@@ -196,5 +196,22 @@ for _path, _method, _fn in [
     api(_path, _method, _fn)
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"}
+
+
+def pick_local_host():
+    """This build has no login, so it only ever binds a loopback address."""
+    host = os.getenv("FLOWKB_HOST", "").strip() or "127.0.0.1"
+    if host not in LOOPBACK_HOSTS:
+        sys.exit(
+            "\n  This local-only build of Flow KB has no login, so it will not listen on %s.\n"
+            "  It only binds 127.0.0.1 (this machine). Unset FLOWKB_HOST, or set it to 127.0.0.1.\n" % host
+        )
+    return host
+
+
 # Local only: bind to this machine. Override the port with FLOWKB_PORT.
-serve(host="127.0.0.1", port=int(os.getenv("FLOWKB_PORT", "5001")), reload=False)
+HOST = pick_local_host()
+PORT = int(os.getenv("FLOWKB_PORT", "5001"))
+print("Flow KB: listening on %s:%d (local only)" % (HOST, PORT), flush=True)
+serve(host=HOST, port=PORT, reload=False)
