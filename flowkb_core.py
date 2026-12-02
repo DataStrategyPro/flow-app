@@ -18,7 +18,7 @@ import threading
 import uuid
 
 APP_NAME = "Flow KB"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.4.1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")          # local SQLite database lives here
 DB_PATH = os.environ.get("FLOWKB_DB") or os.path.join(DATA_DIR, "flowkb.db")
