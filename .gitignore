@@ -11,3 +11,4 @@ __pycache__/
 *.db
 *.db-*
 *.sqlite*
+mcp-token
