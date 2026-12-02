@@ -97,6 +97,30 @@ app, rt = fast_app(
     title="Flow KB · Data Strategy Limited",
 )
 
+class NoStaleAssets:
+    """Browsers may keep an old app.js / style.css for days when a response has no Cache-Control (a phone once
+    ran the first release's script against a current server). The page now links /app.js?v=<version>, and these
+    headers make the browser re-check the page and the static files on every load (a cheap 304 when unchanged)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] != "http" or path.startswith(("/api/", "/mcp")):
+            return await self.app(scope, receive, send)
+
+        async def send2(msg):
+            if msg["type"] == "http.response.start" and msg.get("status") in (200, 304):
+                headers = [(k, v) for k, v in msg.get("headers", []) if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-cache"))
+                msg = {**msg, "headers": headers}
+            await send(msg)
+        await self.app(scope, receive, send2)
+
+
+app.add_middleware(NoStaleAssets)
+
 FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' "
            "height='16' rx='3' fill='%230f172a'/%3E%3Cpath d='M3 4h4v3H3zM9 9h4v3H9z' fill='%2360a5fa'/%3E%3C/svg%3E")
 
@@ -157,7 +181,7 @@ def toolbar():
 @rt("/")
 def get():
     return (Title("Flow KB · Data Strategy Limited"), Link(rel="icon", href=FAVICON),
-            Link(rel="stylesheet", href="/style.css"),
+            Link(rel="stylesheet", href=f"/style.css?v={core.APP_VERSION}"),
             toolbar(),
             Main(Div(Div(Div(EDGE_SVG, Div(id="nodeLayer"), id="world"),
                      Div(H2("Start mapping the workflow"),
@@ -181,7 +205,7 @@ def get():
                  Aside(id="panel")),
             Div(Div(id="modal", role="dialog", aria_modal="true"), id="modalBackdrop", hidden=True),
             Div(id="toast", hidden=True),
-            Script(src="/app.js"))
+            Script(src=f"/app.js?v={core.APP_VERSION}"))
 
 
 # --------------------------------------------------------------------------- JSON API

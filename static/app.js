@@ -42,7 +42,16 @@ function h(tag, attrs, ...kids) {
 }
 function svg(tag, attrs) { const e = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v); return e; }
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const T = t => S.schema.node_types[t];
+/* Node-type lookup that never returns undefined: an unknown or retired type (old data, a newer server, a stale cached script) draws as a plain grey box instead of stopping the whole screen. */
+const TYPE_ALIAS = { validator: 'human_validation' };
+const T = t => {
+  const nt = (S.schema && S.schema.node_types) || {};
+  const k = nt[t] ? t : (TYPE_ALIAS[t] && nt[TYPE_ALIAS[t]] ? TYPE_ALIAS[t] : null);
+  if (k) return nt[k];
+  const name = String(t == null ? 'unknown' : t).replace(/_/g, ' ');
+  return { label: name, short: name, color: '#6b7280', fields: [], summary: [], shape: 'box', help: '', title_label: 'Title', title_placeholder: 'Title', unknown: true };
+};
+const APP_JS_VERSION = '3.4.2';   // must equal APP_VERSION in flowkb_core.py (tests/test_assets.py checks)
 
 /* ---------------- API & save status ---------------- */
 function setStatus() {
@@ -2071,6 +2080,12 @@ async function init() {
     const target = S.projects.find(p => String(p.id) === last) || S.projects[0];
     if (target) await openProject(target.id);
     else { renderPanel(); newProjectDialog(); }
-  } catch (e) { fail(new Error('Could not reach the Flow KB server: ' + e.message)); }
+    if (S.schema && S.schema.version && S.schema.version !== APP_JS_VERSION)
+      toast('This page\'s script (' + APP_JS_VERSION + ') does not match the server (' + S.schema.version + '). Reload the page; if this stays, clear this site\'s data in the browser.', true);
+  } catch (e) {
+    // only a failed request means the server was unreachable; anything else is a drawing problem
+    fail(new Error((e && (e.status || e.name === 'TypeError' && /fetch|network|load failed/i.test(e.message)) ? 'Could not reach the Flow KB server: ' : 'Flow KB could not draw this screen (script ' + APP_JS_VERSION + '; try reloading the page): ') + (e && e.message)));
+    console.error(e);
+  }
 }
 init();
