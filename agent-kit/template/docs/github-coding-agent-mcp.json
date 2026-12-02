@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "flowKb": {
+      "type": "http",
+      "url": "__FLOW_MCP_URL__",
+      "headers": {
+        "Authorization": "Bearer $COPILOT_MCP_FLOWKB_MCP_TOKEN",
+        "X-FlowKB-Actor": "copilot-excel-decomposer"
+      },
+      "tools": [
+        "get_schema", "health", "get_process", "get_process_settings", "get_project", "get_project_settings",
+        "create_node", "get_node", "update_node",
+        "create_edge", "update_edge",
+        "list_links", "add_link", "update_link",
+        "list_sources", "get_source", "create_source", "update_source", "replace_source", "eliminate_source",
+        "migration_status",
+        "list_runs", "record_run", "get_run", "get_run_rows",
+        "add_delivery", "list_recipients", "add_recipient", "update_recipient",
+        "list_events",
+        "list_mappings", "get_mapping", "create_mapping", "update_mapping", "attach_mapping", "find_mapping_candidates",
+        "list_systems", "create_system", "update_system", "connect_systems", "link_sources_to_systems",
+        "get_input_maturity", "set_input_maturity", "list_input_maturity"
+      ]
+    }
+  }
+}

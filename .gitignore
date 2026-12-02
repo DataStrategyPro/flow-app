@@ -1,5 +1,14 @@
 data/
+plash.env
+.env
+*.env
+!plash.env.example
 .venv/
 venv/
 __pycache__/
 *.pyc
+.sesskey
+*.db
+*.db-*
+*.sqlite*
+mcp-token

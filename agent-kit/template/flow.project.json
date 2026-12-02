@@ -1,0 +1,48 @@
+{
+  "$comment": "Single source of truth for WHICH Flow KB instance and which Flow process this repo works on. Written by agent-kit/setup-client.(sh|ps1). The agent reads this on startup, verifies it against Flow, and refuses to write on any mismatch. Older files use project_id / project_name instead of process_id / process_name and still work. Never put tokens here.",
+  "flow": {
+    "base_url": "__FLOW_MCP_URL__",
+    "mcp_server_name": "flowKb",
+    "token_env_var": "FLOWKB_MCP_TOKEN",
+    "process_id": "__PROCESS_ID__",
+    "process_name": "__FLOW_PROCESS_NAME__",
+    "actor": "copilot-excel-decomposer"
+  },
+  "process": {
+    "name": "__PROCESS_NAME__",
+    "slug": "__PROCESS_SLUG__",
+    "period": "__PERIOD__",
+    "first_period": "__PERIOD__"
+  },
+  "paths": {
+    "data_root": "Automated Processes",
+    "code": "src/{slug}",
+    "sql": "sql/{slug}",
+    "check_library": "tools/checks",
+    "verification_tests": "tests/verification/{slug}",
+    "working_log": "docs/WORKING_LOG.md"
+  },
+  "script_naming": {
+    "process_": "pipelines that replicate or transform data (src/{slug}/process_*.py, sql/{slug}/process_*.sql)",
+    "check_": "permanent reconciliation and integrity checks, incl. accounting and stale-mapping checks (src/{slug}/check_*.py)",
+    "report_": "scripts that produce outputs, reports or deliveries (src/{slug}/report_*.py)",
+    "verify_": "parallel-run verification of automated vs reference results (tests/verification/{slug}/verify_*.py)"
+  },
+  "database": {
+    "dsn_env_var": "DB_DSN_READONLY",
+    "note": "Read-only role only. The value of the env var is a connection string held in your OS or secret store, never in this repo."
+  },
+  "row_results": {
+    "max_rows_to_flow": 500,
+    "matches_sample": 25,
+    "hash_row_keys": false,
+    "key_hash_salt_env_var": "ROW_HASH_SALT",
+    "key_hash_length": 12,
+    "mask_columns": [],
+    "mask_text_values": true
+  },
+  "verification": {
+    "tolerance": 0.005,
+    "required_periods": 3
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "flowKb": {
+      "type": "http",
+      "url": "__FLOW_MCP_URL__",
+      "headers": {
+        "Authorization": "Bearer ${env:FLOWKB_MCP_TOKEN}",
+        "X-FlowKB-Actor": "copilot-excel-decomposer"
+      }
+    }
+  }
+}

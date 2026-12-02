@@ -1,0 +1,59 @@
+# >>> flow-agent-kit (managed block: re-run setup-client with --force to refresh)
+# ---- Client data: never commit ----------------------------------------------------------
+# Everything under the data root is ignored except README stubs and .gitkeep placeholders.
+Automated Processes/**
+!Automated Processes/**/
+!Automated Processes/**/README.md
+!Automated Processes/**/.gitkeep
+
+# Spreadsheets, extracts and data dumps anywhere in the repo
+*.xlsx
+*.xlsm
+*.xlsb
+*.xls
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.sqlite
+*.sqlite3
+*.db
+*.bak
+*.mdb
+*.accdb
+*.pdf
+~$*
+
+# ---- Secrets and local config -----------------------------------------------------------
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.secret
+secrets.*
+*credentials*.json
+service-account*.json
+*.dsn
+mcp-config.json
+
+# ---- Local run artefacts (may hold row-level data) --------------------------------------
+*.flow.json
+.cache/
+workbook_profile.*
+
+# ---- Python / editor --------------------------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# Explicitly allowed examples (small, synthetic only). Add paths here ONLY with the consultant's sign-off:
+# !tests/fixtures/synthetic_*.csv
+# <<< flow-agent-kit
