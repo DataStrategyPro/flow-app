@@ -7,6 +7,11 @@ diagnosed from the row, and Flow's check node gets a run per period in exactly t
 Nothing here reads or prints credentials, and nothing is sent anywhere: payloads are written as files for the agent to
 pass to the `record_run` MCP tool. Full, unmasked results stay in the period's `validation/` folder under the data root
 (outside the repo when `paths.data_root` is external; gitignored when it is inside).
+
+Writes under the data root go through `guard_write` / `safe_open` / `safe_write_text`: only `output/`, `output/archive/`,
+`validation/` and the per-process `_history/` folder may be written, never `reference/` or `input/`, never code files, and never
+loose files at the process or period level. The one exception is `tools/scaffold_period.py` (scaffold=True), which creates the
+period folders and README stubs. See the "Never write to the data root" rule in .github/copilot-instructions.md.
 """
 import csv
 import datetime as dt
@@ -90,8 +95,10 @@ class Result(object):
         self.matched_override = None
         self.rows_total = None   # when the check summarises more items than rows kept
 
-    def add(self, key, left=None, right=None, status=None, reason=None, tol=None):
-        "Add a compared item. Numbers are compared within tolerance (abs diff); otherwise pass `status` yourself."
+    def add(self, key, left=None, right=None, status=None, reason=None, tol=None, safe_reason=None):
+        """Add a compared item. Numbers are compared within tolerance (abs diff); otherwise pass `status` yourself.
+        `reason` is the full local text. `safe_reason` (optional) is the same without raw keys or amounts: when key hashing or masking
+        is on, the Flow payload uses it (still scrubbed) instead of `reason`. Use it when a reason names a key or an amount."""
         tol = self.tolerance if tol is None else tol
         ln, rn = num(left), num(right)
         diff = None
@@ -110,7 +117,8 @@ class Result(object):
                 status = "match" if str(left).strip() == str(right).strip() else "mismatch"
         elif ln is not None and rn is not None:
             diff = round(ln - rn, 6)
-        self.rows.append({"key": str(key), "left": left, "right": right, "diff": diff, "status": status, "reason": reason})
+        self.rows.append({"key": str(key), "left": left, "right": right, "diff": diff, "status": status, "reason": reason,
+                          "safe_reason": safe_reason})
         return self.rows[-1]
 
     def warn(self, text):
@@ -132,11 +140,13 @@ class Result(object):
     def failures(self):
         return [r for r in self.rows if r["status"] != "match"]
 
-    def summary(self):
+    def summary(self, clean=None):
+        "One line. `clean` (optional) scrubs the free-text warnings; the name and the counts are never data."
         c = self.counts
         base = "%s: %s | %d item(s): %d ok, %d mismatch, %d missing left, %d missing right" % (
             self.name, "PASS" if self.matched else "FAIL", len(self.rows), c["match"], c["mismatch"], c["missing_left"], c["missing_right"])
-        return base + ("; " + "; ".join(self.warnings) if self.warnings else "")
+        warns = [clean(w) for w in self.warnings] if clean else self.warnings
+        return base + ("; " + "; ".join(warns) if warns else "")
 
 
 def fmt(v):
@@ -169,6 +179,9 @@ DATA_ROOT_ENV_ALIASES = ("DATA_ROOT",)
 DEFAULT_DATA_ROOT = "Automated Processes"
 ROLE_FOLDERS = ("reference", "input", "output", "validation")      # "archive" is output/archive
 ROLES = ROLE_FOLDERS + ("archive",)
+HISTORY_DIR = "_history"                                             # <data_root>/<process>/_history/: state kept across periods by check_ scripts
+WRITABLE_ROLES = ("output", "archive", "validation", "history")      # the only places a script may write under the data root
+CODE_SUFFIXES = (".py", ".pyw", ".pyc", ".ipynb", ".sql", ".ps1", ".psm1", ".sh", ".bash", ".bat", ".cmd", ".js", ".ts", ".vbs", ".r", ".rb", ".pl")
 _WIN_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//[^/])")           # C:\x, C:/x, \\server\share
 
 
@@ -261,7 +274,7 @@ def validation_dir(cfg, repo_root, period, create=False, environ=None):
     "<data_root>/<process>/<period>/validation: where unmasked, row-level results go (never the repo when the root is external)."
     d = process_dir(cfg, repo_root, period, environ) / "validation"
     if create:
-        d.mkdir(parents=True, exist_ok=True)
+        safe_mkdir(d, cfg, repo_root, environ=environ)
     return d
 
 
@@ -282,7 +295,7 @@ def locate(path, cfg=None, repo_root=None, environ=None):
         parts = ([None] + ps[idx[-1]:] if idx[-1] == 0 else ps[idx[-1] - 1:]) if idx else []
     proc = parts[0] if len(parts) > 1 else None
     period = parts[1] if len(parts) > 2 and re.fullmatch(r"\d{6}", parts[1]) else None
-    role = None
+    role = "history" if len(parts) > 1 and parts[1] == HISTORY_DIR else None
     if period and len(parts) > 2:
         first = parts[2].lower()
         if first == "output" and len(parts) > 3 and parts[3].lower() == "archive":
@@ -293,8 +306,87 @@ def locate(path, cfg=None, repo_root=None, environ=None):
 
 
 def infer_role(path, cfg=None, repo_root=None, environ=None):
-    "reference | input | output | archive | validation | None, from the folder the file sits in."
+    "reference | input | output | archive | validation | history (<process>/_history/) | None, from the folder the file sits in."
     return locate(path, cfg, repo_root, environ)[2]
+
+
+def history_dir(cfg, repo_root, environ=None):
+    "<data_root>/<process>/_history: state the check_ scripts keep across periods (the stale-mapping key history). Local, never sent to Flow."
+    return process_dir(cfg, repo_root, None, environ) / HISTORY_DIR
+
+
+def history_paths(cfg, repo_root, slug, environ=None):
+    """(write_path, read_path) for a check's history file. It is written to <process>/_history/<slug>__keys.json. Kits before this change
+    kept it at <process>/<slug>__keys.json, so that old file is still READ when the new one does not exist yet (and is never deleted)."""
+    new = history_dir(cfg, repo_root, environ) / ("%s__keys.json" % slug)
+    old = process_dir(cfg, repo_root, None, environ) / ("%s__keys.json" % slug)
+    return new, (new if new.is_file() or not old.is_file() else old)
+
+
+def _rel_parts(p, dr):
+    try:
+        return list(Path(os.path.realpath(str(p))).relative_to(os.path.realpath(str(dr))).parts)
+    except ValueError:
+        return None
+
+
+def _scaffold_shape(parts, is_dir):
+    "True for the folders (and README.md files) the scaffold-period tool may create: the root, <process>, <period>, the five role folders, _history."
+    n = len(parts)
+    if is_dir:
+        if n <= 1:
+            return True
+        if n == 2:
+            return bool(re.fullmatch(r"\d{6}", parts[1])) or parts[1] == HISTORY_DIR
+        if n == 3 and re.fullmatch(r"\d{6}", parts[1]):
+            return parts[2] in ROLE_FOLDERS
+        return n == 4 and re.fullmatch(r"\d{6}", parts[1]) is not None and parts[2] == "output" and parts[3] == "archive"
+    return bool(parts) and parts[-1] == "README.md" and _scaffold_shape(parts[:-1], True)
+
+
+def guard_write(path, cfg, repo_root, scaffold=False, is_dir=False, environ=None):
+    """Refuse (SystemExit) a write the data-root rule forbids; return the absolute Path when it is fine. Applies only to paths under the data
+    root (the repo and other folders are not this guard's business). Under the data root a script may write ONLY to
+    <process>/<period>/{output, output/archive, validation}/ and <process>/_history/. Never to reference/ or input/, never loose files
+    at the root/process/period level, and never a code file (.py .sql .ps1 .sh ...) anywhere. `scaffold=True` is for
+    tools/scaffold_period.py alone: it may also create the period folders and README.md stubs, nothing else."""
+    p = Path(os.path.abspath(os.path.expanduser(str(path))))
+    dr = data_root_info(cfg, repo_root, environ)["path"]
+    parts = _rel_parts(p, dr)
+    if parts is None:
+        return p
+    shown = "<data_root>/" + "/".join(parts)
+    if not is_dir and p.suffix.lower() in CODE_SUFFIXES:
+        sys.exit("Refusing to write %s: code and SQL live in the repo (src/, sql/, tests/, tools/), never under the data root." % shown)
+    role = locate(p, cfg, repo_root, environ)[2]
+    if role in WRITABLE_ROLES:
+        return p
+    if scaffold and _scaffold_shape(parts, is_dir):
+        return p
+    sys.exit("Refusing to write %s: under the data root scripts may write only to output/, output/archive/, validation/ and <process>/_history/ "
+             "(reference/ and input/ are read-only; only /scaffold-period creates period folders and README stubs)." % shown)
+
+
+def safe_mkdir(path, cfg, repo_root, scaffold=False, environ=None):
+    "mkdir -p, after guard_write."
+    p = guard_write(path, cfg, repo_root, scaffold=scaffold, is_dir=True, environ=environ)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def safe_open(path, cfg, repo_root, mode="w", scaffold=False, environ=None, **kw):
+    "open() for writing under the guard (creates the parent folder through safe_mkdir). Reading modes are not guarded."
+    if not set(mode) & set("wax+"):
+        return open(path, mode, **kw)
+    p = guard_write(path, cfg, repo_root, scaffold=scaffold, environ=environ)
+    safe_mkdir(p.parent, cfg, repo_root, scaffold=scaffold, environ=environ)
+    return open(p, mode, **kw)
+
+
+def safe_write_text(path, text, cfg, repo_root, scaffold=False, environ=None):
+    with safe_open(path, cfg, repo_root, "w", scaffold=scaffold, environ=environ, encoding="utf8") as f:
+        f.write(text)
+    return Path(path)
 
 
 def expand_spec_path(text, cfg, repo_root, period=None):
@@ -343,8 +435,87 @@ def sha256_file(p):
     return "sha256:" + h.hexdigest()
 
 
+_A1_RANGE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+):\$?([A-Za-z]{1,3})\$?(\d+)$")
+
+
+def _col_index(letters):
+    n = 0
+    for ch in letters.upper():
+        n = n * 26 + ord(ch) - 64
+    return n
+
+
+def read_xlsx_table(path, sheet="", bounds=""):
+    """(rows, sheet title) for one table on a worksheet. Header names are normalised (norm). `bounds` says where the table sits:
+      ""                 header on row 1, data to the end of the sheet (blank rows skipped). The default, as before.
+      "4"                header on row 4, data to the end of the sheet
+      "4:blank"          header on row 4, data stops at the first completely blank row (a control block or notes below are not read)
+      "4:20"             header on row 4, last data row is row 20 (inclusive)
+      "A4:E8"            an explicit range: first row is the header, columns A to E, last row 8
+      "table:<Name>"     an Excel table (Insert > Table); `sheet` may be empty to search every sheet
+      "name:<Name>"      a defined (named) range that covers the header and data
+    Spec form: xlsx:<path>#<sheet>!<bounds>, e.g. xlsx:{process_dir}/reference/Book.xlsx#Report!4:blank"""
+    import openpyxl
+    b = (bounds or "").strip()
+    hdr, end, stop_blank, c1, c2 = 1, None, False, None, None
+    rich = b.lower().startswith(("table:", "name:"))
+    wb = openpyxl.load_workbook(path, read_only=not rich, data_only=True)
+    try:
+        ws = None
+        if rich:
+            kind, _, nm = b.partition(":")
+            nm = nm.strip()
+            ref = None
+            if kind.lower() == "table":
+                for w in ([wb[sheet]] if sheet else wb.worksheets):
+                    if nm in w.tables:
+                        ws, ref = w, w.tables[nm].ref
+                        break
+                if ref is None:
+                    sys.exit("No Excel table %r%s in %s." % (nm, " on sheet %r" % sheet if sheet else "", Path(path).name))
+            else:
+                try:
+                    dn = wb.defined_names[nm]
+                    dest = list(dn.destinations)
+                except Exception:                                   # noqa: BLE001
+                    dest = []
+                if not dest:
+                    sys.exit("No defined name %r in %s." % (nm, Path(path).name))
+                ws, ref = wb[dest[0][0]], dest[0][1]
+            b = ref
+        m = _A1_RANGE.match(b)
+        if m:
+            c1, c2, hdr, end = _col_index(m.group(1)), _col_index(m.group(3)), int(m.group(2)), int(m.group(4))
+        elif b:
+            first, _, last = b.partition(":")
+            if not first.strip().isdigit() or (last and last.strip().lower() != "blank" and not last.strip().isdigit()):
+                sys.exit("Bad table bounds %r (use N, N:blank, N:endrow, A1:E9, table:Name or name:Name)." % bounds)
+            hdr = int(first)
+            if last.strip().lower() == "blank":
+                stop_blank = True
+            elif last.strip():
+                end = int(last)
+        if ws is None:
+            ws = wb[sheet] if sheet else wb.worksheets[0]
+        it = ws.iter_rows(min_row=hdr, max_row=end, min_col=c1, max_col=c2, values_only=True)
+        first_row = next(it, None)
+        if first_row is None:
+            sys.exit("Sheet %r has no header row at row %d." % (ws.title, hdr))
+        head = [norm(h) if h is not None else "" for h in first_row]
+        rows = []
+        for r in it:
+            if all(v is None or (isinstance(v, str) and not v.strip()) for v in r):
+                if stop_blank:
+                    break
+                continue
+            rows.append(dict(zip(head, r)))
+        return rows, ws.title
+    finally:
+        wb.close()
+
+
 def load_rows(root, spec, cfg=None, period=None):
-    """Side spec -> (rows, meta). Specs: csv:<path> | xlsx:<path>#<sheet>[!<header row>] | sql:<path to .sql>.
+    """Side spec -> (rows, meta). Specs: csv:<path> | xlsx:<path>#<sheet>[!<bounds>] (bounds: see read_xlsx_table; default header row 1, to the end) | sql:<path to .sql>.
     A path may be relative to the repo root (as before) or absolute (e.g. under an external data root), may start with ~ or use
     environment variables, and may use the placeholders {data_root}, {process_dir} (= <data_root>/<process>/<period>) and {period}.
     Flow only ever sees a portable reference (see portable_ref), never a local absolute path.
@@ -362,17 +533,9 @@ def load_rows(root, spec, cfg=None, period=None):
             rows = [dict(zip(head, r)) for r in rd]
         return rows, {"ref": ref, "hash": sha256_file(path)}
     if kind == "xlsx":
-        import openpyxl
-        sheet, _, hdr = tail.partition("!")
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        ws = wb[sheet] if sheet else wb.worksheets[0]
-        it = ws.iter_rows(values_only=True)
-        for _ in range(int(hdr or 1) - 1):
-            next(it)
-        head = [norm(h) if h is not None else "" for h in next(it)]
-        rows = [dict(zip(head, r)) for r in it if any(v is not None for v in r)]
-        wb.close()
-        return rows, {"ref": ref, "sheet": ws.title, "hash": sha256_file(path)}
+        sheet, _, bounds = tail.partition("!")
+        rows, title = read_xlsx_table(path, sheet, bounds)
+        return rows, {"ref": ref, "sheet": title, "hash": sha256_file(path)}
     if kind == "sql":
         import importlib.util
         vt = Path(root) / "tests" / "verification" / "verify_template.py"
@@ -390,7 +553,14 @@ def _row_cfg(cfg):
     r = cfg.get("row_results", {})
     return {"cap": int(r.get("max_rows_to_flow", 500)), "sample": int(r.get("matches_sample", 25)),
             "hash": bool(r.get("hash_row_keys")) or r.get("key_mode") == "hash", "salt_env": r.get("key_hash_salt_env_var", "ROW_HASH_SALT"),
-            "n": int(r.get("key_hash_length", 12)), "mask_cols": set(r.get("mask_columns", [])), "mask_text": r.get("mask_text_values", True)}
+            "n": int(r.get("key_hash_length", 12)), "mask_cols": set(r.get("mask_columns", [])), "mask_text": r.get("mask_text_values", True),
+            "redact": r.get("redact_reason_text")}
+
+
+def _redact_on(c):
+    """Reason / note text sent to Flow is scrubbed of raw keys and amounts when key hashing or column masking is on (the default for
+    row_results.redact_reason_text = null), or always / never when it is true / false."""
+    return bool(c["hash"] or c["mask_cols"]) if c["redact"] is None else bool(c["redact"])
 
 
 def _salt(c):
@@ -399,6 +569,49 @@ def _salt(c):
         sys.exit("Key hashing needs env var %s: a secret of at least 16 characters, the same for every run of this client, "
                  "held in your OS or secret store (never in a file or in Flow)." % c["salt_env"])
     return salt
+
+
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.,:/\\\-]*")
+_PERIOD = re.compile(r"20\d{2}(0[1-9]|1[0-2])")
+
+
+def make_redactor(c, salt, keys):
+    """Returns redact(text, own_key="") -> text with raw key values and amounts replaced, for anything that goes to Flow. A known key (or
+    part of a key) becomes the SAME hash as in the row's key column when hashing is on (so it can be looked up locally), otherwise '***'.
+    Any other number with 3+ digits or a decimal (an amount such as 9249.82) becomes '***'; any other id with digits (P-500, J1, a date)
+    is hashed like a key (or '***' when not hashing). Kept as they are: words, bare 1-2 digit numbers (counts, percentages) and YYYYMM periods. Local files keep the full detail."""
+    def split(k):
+        return [x.strip() for x in str(k).split("|") if len(x.strip()) >= 2]
+    single = {x.casefold(): x for k in keys for x in split(k) if " " not in x}
+
+    def hide(tok):
+        return ("h:" + hmac.new(salt.encode(), tok.encode(), hashlib.sha256).hexdigest()[:c["n"]]) if c["hash"] else "***"
+
+    def redact(text, own_key=""):
+        if not text:
+            return text
+        own = sorted(set(split(own_key)), key=lambda x: -len(x))
+        canon = {x.casefold(): x for x in own}
+        pat = _TOKEN.pattern
+        if own:                                    # this row's own key (it may hold spaces) first, then any token
+            pat = r"(?<![A-Za-z0-9])(?P<key>%s)(?![A-Za-z0-9])|%s" % ("|".join(re.escape(x) for x in own), pat)
+        rx = re.compile(pat, re.I)
+
+        def sub(m):
+            if own and m.group("key"):
+                return hide(canon[m.group("key").casefold()])
+            t = m.group(0)
+            tail = re.search(r"[.,:/\\\-]+$", t)
+            core, trail = (t[:tail.start()], tail.group(0)) if tail else (t, "")
+            if not core or _PERIOD.fullmatch(core) or re.fullmatch(r"\d{1,2}", core):
+                return t
+            if core.casefold() in single:
+                return hide(single[core.casefold()]) + trail
+            if re.fullmatch(r"[\d.,]+", core):       # an amount or a count: not a key, never a hash
+                return "***" + trail
+            return hide(core) + trail if re.search(r"\d", core) else t
+        return rx.sub(sub, str(text))
+    return redact
 
 
 def to_payload(res, cfg, period, node_id, run_by=None, message="", left_meta=None, right_meta=None):
@@ -410,6 +623,7 @@ def to_payload(res, cfg, period, node_id, run_by=None, message="", left_meta=Non
     good = [r for r in rows if r["status"] == "match"]
     step = max(1, len(good) // c["sample"]) if c["sample"] else 0
     pick = bad[:c["cap"]] + (good[::step][:c["sample"]] if c["sample"] else [])
+    redact = make_redactor(c, salt, [r["key"] for r in rows]) if _redact_on(c) else (lambda t, own_key="": t)
     out = []
     for r in pick:
         key = r["key"]
@@ -417,12 +631,12 @@ def to_payload(res, cfg, period, node_id, run_by=None, message="", left_meta=Non
             key = "|".join("h:" + hmac.new(salt.encode(), p.encode(), hashlib.sha256).hexdigest()[:c["n"]] for p in key.split("|"))
         item = {"key": key, "left": _mask(r["left"], c), "right": _mask(r["right"], c), "status": r["status"]}
         if r["reason"]:
-            item["reason"] = r["reason"]
+            item["reason"] = redact(r.get("safe_reason") or r["reason"], r["key"]) if _redact_on(c) else r["reason"]
         if r["diff"] is not None:
             item["diff"] = r["diff"]
         out.append(item)
     cnt = res.counts
-    notes = list(res.notes)
+    notes = [redact(n) for n in res.notes]
     notes.append("Rows sent to Flow: %d of %d (failures first, capped at %d; plus a sample of matches). Full results are local." % (
         len(out), len(rows), c["cap"]))
     payload = {"node_id": node_id, "period": period, "tolerance": res.tolerance, "matched": res.matched,
@@ -430,7 +644,7 @@ def to_payload(res, cfg, period, node_id, run_by=None, message="", left_meta=Non
                "missing_left": cnt["missing_left"], "missing_right": cnt["missing_right"],
                "key_label": res.key_label, "value_label": res.value_label,
                "left": dict(left_meta or {}, label=res.left_label), "right": dict(right_meta or {}, label=res.right_label),
-               "summary": res.summary()[:400],
+               "summary": res.summary(redact)[:400],
                "message": ((message.strip() + " | ") if message.strip() else "") + " ".join(notes),
                "run_by": run_by or cfg.get("flow", {}).get("actor", "copilot-excel-decomposer"), "rows": out}
     if c["hash"]:
@@ -448,22 +662,23 @@ def _mask(v, c):
 
 
 def write_outputs(res, cfg, root, period, node_id, script, message="", left_meta=None, right_meta=None):
-    """Write <check>__<period>__runNN.{csv,flow.json,md} to the period's validation/ folder (under the data root) and return (payload, stem)."""
+    """Write <check>__<period>__runNN.{csv,flow.json,md} to the period's validation/ folder (under the data root) and return (payload, stem).
+    The .csv and .md are local and keep full detail; the .flow.json is what may go to Flow (keys hashed, reasons redacted when configured)."""
     vdir = validation_dir(cfg, root, period, create=True)
     run_no = 1 + len(list(vdir.glob("%s__%s__run*.csv" % (res.name, period))))
     stem = "%s__%s__run%02d" % (res.name, period, run_no)
-    with open(vdir / (stem + ".csv"), "w", newline="", encoding="utf8") as f:      # full and UNMASKED, local only
+    with safe_open(vdir / (stem + ".csv"), cfg, root, "w", newline="", encoding="utf8") as f:      # full and UNMASKED, local only
         w = csv.writer(f)
         w.writerow(["key", "left", "right", "diff", "status", "reason"])
         for r in res.rows:
             w.writerow([r["key"], r["left"], r["right"], r["diff"], r["status"], r["reason"] or ""])
     payload = to_payload(res, cfg, period, node_id, run_by=script, message=message, left_meta=left_meta, right_meta=right_meta)
-    (vdir / (stem + ".flow.json")).write_text(json.dumps(payload, indent=2, default=str), encoding="utf8")
+    safe_write_text(vdir / (stem + ".flow.json"), json.dumps(payload, indent=2, default=str), cfg, root)
     causes = {}
     for r in res.failures:
         causes[r["reason"] or r["status"]] = causes.get(r["reason"] or r["status"], 0) + 1
     md = ["# %s, period %s, run %02d" % (res.name, period, run_no), "", "- %s" % res.title,
           "- Result: **%s**" % ("PASS" if res.matched else "FAIL"), "- " + res.summary()] + \
          ["- Cause: %s x %d" % (k, v) for k, v in sorted(causes.items(), key=lambda kv: -kv[1])[:20]]
-    (vdir / (stem + ".md")).write_text("\n".join(md) + "\n", encoding="utf8")
+    safe_write_text(vdir / (stem + ".md"), "\n".join(md) + "\n", cfg, root)
     return payload, stem

@@ -231,7 +231,7 @@ class Runner(unittest.TestCase):
                 self.assertTrue(pl["rows"] and "reason" in [k for r in pl["rows"] for k in r][0:0] + ["reason"])
                 for k in ("rows_compared", "rows_matched", "rows_mismatched", "missing_left", "missing_right", "key_label", "message"):
                     self.assertIn(k, pl)
-            hist = json.loads((root / "Automated Processes" / "Demo" / "mapping_coverage_products__keys.json").read_text())
+            hist = json.loads((root / "Automated Processes" / "Demo" / "_history" / "mapping_coverage_products__keys.json").read_text())
             self.assertEqual(sorted(hist["202610"]), ["A1", "Z9"])
             p2 = subprocess.run([sys.executable, str(script), "--period", "202610", "--only", "debits_equal_credits"], cwd=root, capture_output=True, text=True)
             self.assertTrue((vdir / "debits_equal_credits__202610__run02.flow.json").is_file(), p2.stdout + p2.stderr)
@@ -277,7 +277,8 @@ def make_repo(root, data_root, with_check=True):
     "A minimal client repo: tools/checks, verify_template, profile_workbook, flow.project.json (and a check_demo.py runner)."
     root = Path(root)
     shutil.copytree(CHECKS, root / "tools" / "checks", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy(TPL / "tools" / "profile_workbook.py", root / "tools" / "profile_workbook.py")
+    for f in ("profile_workbook.py", "scaffold_period.py", "audit_data_root.py"):
+        shutil.copy(TPL / "tools" / f, root / "tools" / f)
     (root / "tests" / "verification").mkdir(parents=True)
     shutil.copy(TPL / "tests" / "verification" / "verify_template.py", root / "tests" / "verification" / "verify_template.py")
     (root / "flow.project.json").write_text(json.dumps(tpl_cfg(data_root)))
@@ -485,6 +486,451 @@ def _setup_sh(repo, *extra, env=None, cwd=None):
                cwd or repo.parent, env, stdin=subprocess.DEVNULL, timeout=120)
 
 
+# ---- round 2: reason-text redaction, history location, scaffold, table bounds, never-write guard --------------------------
+class _Salt(unittest.TestCase):
+    def setUp(self):
+        self._old = os.environ.get("ROW_HASH_SALT")
+        os.environ["ROW_HASH_SALT"] = "0123456789abcdefXYZ-test-salt"
+        self.addCleanup(lambda: os.environ.pop("ROW_HASH_SALT", None) if self._old is None else os.environ.__setitem__("ROW_HASH_SALT", self._old))
+
+
+def _mapping_result():
+    data = [{"product_code": "P-500", "paid": "5000.00"}, {"product_code": "P-500", "paid": "4249.82"}, {"product_code": "P-100", "paid": "10"}]
+    mp = [{"product_code": "P-100", "category": "A"}]
+    return mc.mapping_coverage(data, mp, "product_code", "product_code", amount_col="paid", mapping_value_col="category", period="202611")
+
+
+class ReasonRedaction(_Salt):
+    HASH = {"row_results": {"hash_row_keys": True, "key_hash_length": 12}}
+
+    def test_stale_mapping_reason_has_no_raw_key_or_amount_when_hashing(self):
+        res = _mapping_result()
+        raw_reason = [r for r in res.rows if r["status"] == "missing_right"][0]["reason"]
+        self.assertIn("P-500", raw_reason)                                  # the local detail is still there
+        self.assertIn("9249.82", raw_reason)
+        pl = cc.to_payload(res, self.HASH, "202611", 5)
+        text = json.dumps(pl)
+        self.assertNotIn("P-500", text)                                      # no raw key anywhere in what goes to Flow
+        texts = json.dumps([r.get("reason") for r in pl["rows"]] + [pl["message"], pl["summary"]])      # the numeric left value is row data, not text
+        for leak in ("9249", "5000.00", "4249.82"):
+            self.assertNotIn(leak, texts, leak)
+        bad = [r for r in pl["rows"] if r["status"] == "missing_right"][0]
+        h = cc.make_redactor(cc._row_cfg(self.HASH), os.environ["ROW_HASH_SALT"], [])("P-500", "P-500")
+        self.assertEqual(bad["key"], h)
+        self.assertEqual(bad["reason"], "no mapping entry (2 rows)")        # the built-in check words it without the key
+        # a custom check that puts the key and amount in its own reason text: scrubbed, and the key becomes the SAME hash as the key column
+        cres = cc.Result("c", "t")
+        cres.add("P-500", 9249.82, None, status="missing_right", reason="no mapping entry for P-500 (2 rows, amount 9249.82)")
+        cp = cc.to_payload(cres, self.HASH, "202611", 5)["rows"][0]
+        self.assertEqual(cp["reason"], "no mapping entry for %s (2 rows, amount ***)" % cp["key"])
+        self.assertEqual(cp["key"], h)
+        self.assertIn("2 rows", bad["reason"])                              # the count (not data) is kept
+        self.assertNotIn("9249", pl["message"])                             # notes are scrubbed as well
+        self.assertNotIn("9249", pl["summary"])
+
+    def test_duplicate_and_completeness_reasons(self):
+        rows = [{"journal_id": "JNL-77", "account": "1", "date": "d", "amount": 5.25, "description": "x"},
+                {"journal_id": "JNL-88", "account": "1", "date": "d", "amount": 5.25, "description": "x"}]
+        res = acc.duplicate_journals(rows)
+        self.assertTrue(any("JNL-77" in (r["reason"] or "") for r in res.rows))
+        text = json.dumps(cc.to_payload(res, self.HASH, "202611", 5))
+        for leak in ("JNL-77", "JNL-88"):
+            self.assertNotIn(leak, text)
+        comp = acc.completeness([{"p": "202610", "a": "ACME-NZ"}], period_col="p", key_col="a", expected_keys=["ACME-NZ", "ZEBRA"], current_period="202610")
+        self.assertTrue(any("ZEBRA" in (r["reason"] or "") for r in comp.rows))
+        text = json.dumps(cc.to_payload(comp, self.HASH, "202610", 5))
+        self.assertNotIn("ZEBRA", text)
+        self.assertNotIn("ACME-NZ", text)
+        ic = acc.intercompany_eliminates([{"entity": "ALPHA", "counterparty": "BETA", "amount": 100}, {"entity": "BETA", "counterparty": "ALPHA", "amount": -90}],
+                                         entity_col="entity", counterparty_col="counterparty", amount_col="amount")
+        text = json.dumps(cc.to_payload(ic, self.HASH, "202610", 5))
+        self.assertNotIn("ALPHA", text)
+        self.assertNotIn("10.00", text)
+
+    def test_masking_without_hashing_uses_stars_and_default_is_unchanged(self):
+        res = _mapping_result()
+        pm = cc.to_payload(res, {"row_results": {"mask_columns": ["product_code"]}}, "202611", 5)
+        masked = json.dumps([r.get("reason") for r in pm["rows"]] + [pm["message"]])
+        self.assertNotIn("9249.82", masked)
+        self.assertIn("***", masked)
+        plain = cc.to_payload(res, {"row_results": {}}, "202611", 5)                      # neither hashing nor masking: nothing changes
+        self.assertIn("P-500", [r["reason"] for r in plain["rows"] if r["status"] == "missing_right"][0])
+        pf = cc.to_payload(res, {"row_results": {"redact_reason_text": True}}, "202611", 5)
+        self.assertNotIn("9249.82", json.dumps([r.get("reason") for r in pf["rows"]] + [pf["message"]]))
+        po = cc.to_payload(res, {"row_results": dict(self.HASH["row_results"], redact_reason_text=False)}, "202611", 5)
+        self.assertIn("9249.82", json.dumps([r.get("reason") for r in po["rows"]] + [po["message"]]))                                                      # an explicit opt-out is honoured
+
+    def test_end_to_end_flow_json_scrubbed_local_files_keep_detail(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            ext = tmp / "SP" / "Root"
+            repo = tmp / "repo"
+            (ext / "Demo" / "202611" / "input").mkdir(parents=True)
+            repo.mkdir()
+            make_repo(repo, str(ext), with_check=False)
+            cfg = json.loads((repo / "flow.project.json").read_text())
+            cfg["row_results"]["hash_row_keys"] = True
+            cfg["process"]["period"] = "202611"
+            (repo / "flow.project.json").write_text(json.dumps(cfg))
+            code = ("import sys; sys.path.insert(0,'tools/checks'); import check_common as cc, check_mapping_coverage as mc\n"
+                    "cfg, root = cc.load_cfg('flow.project.json')\n"
+                    "data=[{'p':'P-500','a':'5000.00'},{'p':'P-500','a':'4249.82'}]\n"
+                    "res = mc.mapping_coverage(data, [{'p':'P-1','c':'x'}], 'p','p', amount_col='a', mapping_value_col='c', period='202611')\n"
+                    "res.name='mapping_coverage_products'\n"
+                    "payload, stem = cc.write_outputs(res, cfg, root, '202611', 9, 'check_demo.py')\n"
+                    "print(stem)\n")
+            p = run([sys.executable, "-c", code], repo, {"ROW_HASH_SALT": "0123456789abcdefXYZ-test-salt"})
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            vdir = ext / "Demo" / "202611" / "validation"
+            flow = (vdir / "mapping_coverage_products__202611__run01.flow.json").read_text()
+            self.assertNotIn("P-500", flow)
+            fj = json.loads(flow)
+            self.assertNotIn("9249.82", json.dumps([r.get("reason") for r in fj["rows"]] + [fj["message"], fj["summary"]]))
+            local = (vdir / "mapping_coverage_products__202611__run01.csv").read_text()
+            self.assertIn("P-500", local)                                                  # the local, unmasked file keeps the detail
+            self.assertIn("9249.82", local)
+
+
+class HistoryLocation(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name).resolve()
+        self.repo, self.ext = self.tmp / "repo", self.tmp / "SP" / "Root"
+        (self.ext / "Demo" / "202610" / "input").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.ext / "Demo" / "202610" / "input" / "data.csv").write_text("code,amt\nA1,5\nZ9,7\n")
+        (self.tmp / "map.csv").write_text("code,cat\nA1,x\n")
+        make_repo(self.repo, str(self.ext))
+        f = self.repo / "src" / "demo" / "check_demo.py"
+        t = f.read_text()
+        a, b = t.index("CHECKS = ["), t.index("# ----", t.index("CHECKS = ["))
+        block = ('CHECKS = [{"slug": "mapping_coverage_products", "check": "mapping_coverage", "node_id": 12, "data": "csv:{process_dir}/input/data.csv",\n'
+                 '  "data2": "csv:%s", "params": {"data_key_col": "code", "mapping_key_col": "code", "mapping_value_col": "cat", "amount_col": "amt", "history": True}}]\n' % (self.tmp / "map.csv"))
+        f.write_text(t[:a] + block + t[b:])
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_history_goes_to_underscore_history_and_old_location_is_still_read(self):
+        old = self.ext / "Demo" / "mapping_coverage_products__keys.json"
+        old.write_text(json.dumps({"202609": ["A1"]}))                                     # a kit before this change left it here
+        p = run([sys.executable, "src/demo/check_demo.py", "--period", "202610"], self.repo)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        new = self.ext / "Demo" / "_history" / "mapping_coverage_products__keys.json"
+        self.assertTrue(new.is_file(), p.stdout + p.stderr)
+        h = json.loads(new.read_text())
+        self.assertEqual(sorted(h), ["202609", "202610"])                                  # the old content was read and carried over
+        self.assertEqual(json.loads(old.read_text()), {"202609": ["A1"]})                  # the old file is left alone (never deleted or edited)
+        self.assertEqual(cc.infer_role(new, tpl_cfg(str(self.ext)), self.repo), "history")
+        self.assertIn("new since 202609", (self.ext / "Demo" / "202610" / "validation" / "mapping_coverage_products__202610__run01.csv").read_text())
+        # second run reads the new file
+        run([sys.executable, "src/demo/check_demo.py", "--period", "202610"], self.repo)
+        self.assertEqual(sorted(json.loads(new.read_text())), ["202609", "202610"])
+        self.assertFalse(list((self.ext / "Demo").glob("*.json")) != [old], "no new history file at the old place")
+
+
+class NeverWriteGuard(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name).resolve()
+        self.repo, self.ext = self.tmp / "repo", self.tmp / "SP" / "Root"
+        self.p = self.ext / "Demo" / "202610"
+        for d in ("reference", "input", "output/archive", "validation"):
+            (self.p / d).mkdir(parents=True)
+        self.repo.mkdir()
+        self.cfg = tpl_cfg(str(self.ext))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def refused(self, path, **kw):
+        with self.assertRaises(SystemExit) as cm:
+            cc.guard_write(path, self.cfg, self.repo, **kw)
+        return str(cm.exception)
+
+    def test_allowed_places(self):
+        for f in ("output/x.xlsx", "output/archive/x_20261203-101010.xlsx", "validation/c__202610__run01.csv", "validation/workbook_profile.json"):
+            cc.guard_write(self.p / f, self.cfg, self.repo)
+        cc.guard_write(self.ext / "Demo" / "_history" / "k__keys.json", self.cfg, self.repo)
+        cc.guard_write(self.tmp / "elsewhere" / "any.py", self.cfg, self.repo)              # outside the data root: not this guard's business
+        cc.guard_write(self.repo / "src" / "x.py", self.cfg, self.repo)
+
+    def test_refused_places(self):
+        for f in ("reference/Book.xlsx", "reference/notes.md", "input/a.csv", "period.txt", "Other/x.csv"):
+            self.assertIn("Refusing to write", self.refused(self.p / f), f)
+        self.assertIn("Refusing", self.refused(self.ext / "loose.csv"))
+        self.assertIn("Refusing", self.refused(self.ext / "Demo" / "loose.csv"))
+        self.assertIn("Refusing", self.refused(self.ext / "Demo" / "202610" / "scratch" / "a.csv"))
+        self.assertIn("reference/ and input/ are read-only", self.refused(self.p / "input" / "a.csv"))
+
+    def test_code_files_refused_even_in_allowed_folders(self):
+        for f in ("validation/fix.py", "output/q.sql", "output/archive/run.ps1", "validation/go.sh", "validation/x.PY"):
+            self.assertIn("code and SQL live in the repo", self.refused(self.p / f), f)
+        with self.assertRaises(SystemExit):
+            cc.safe_write_text(self.p / "validation" / "helper.py", "print(1)", self.cfg, self.repo)
+        self.assertFalse((self.p / "validation" / "helper.py").exists())
+
+    def test_safe_helpers_write_where_allowed_and_nowhere_else(self):
+        cc.safe_write_text(self.p / "validation" / "ok.md", "x", self.cfg, self.repo)
+        with cc.safe_open(self.p / "output" / "a.csv", self.cfg, self.repo, "w") as f:
+            f.write("a")
+        self.assertTrue((self.p / "output" / "a.csv").is_file())
+        with self.assertRaises(SystemExit):
+            cc.safe_open(self.p / "input" / "a.csv", self.cfg, self.repo, "w")
+        with self.assertRaises(SystemExit):
+            cc.safe_mkdir(self.p / "scratch", self.cfg, self.repo)
+        self.assertFalse((self.p / "scratch").exists())
+        self.assertFalse((self.p / "input" / "a.csv").exists())
+        (self.p / "input" / "a.csv").write_text("client file")                                   # (a person put it there)
+        with cc.safe_open(self.p / "input" / "a.csv", self.cfg, self.repo, "r") as f:           # reads are never guarded
+            self.assertEqual(f.read(), "client file")
+
+    def test_scaffold_exception_is_narrow(self):
+        new = self.ext / "Demo" / "202612"
+        cc.guard_write(new, self.cfg, self.repo, scaffold=True, is_dir=True)
+        cc.guard_write(new / "reference", self.cfg, self.repo, scaffold=True, is_dir=True)
+        cc.guard_write(new / "output" / "archive", self.cfg, self.repo, scaffold=True, is_dir=True)
+        cc.guard_write(new / "reference" / "README.md", self.cfg, self.repo, scaffold=True)
+        cc.guard_write(self.ext / "README.md", self.cfg, self.repo, scaffold=True)
+        for f in ("reference/Book.xlsx", "input/a.csv", "notes.txt", "reference/README.md.bak", "validation/x.py"):
+            self.assertIn("Refusing", self.refused(new / f, scaffold=True), f)
+        with self.assertRaises(SystemExit):
+            cc.guard_write(new / "scratch", self.cfg, self.repo, scaffold=True, is_dir=True)
+        with self.assertRaises(SystemExit):
+            cc.guard_write(new / "reference" / "README.md", self.cfg, self.repo, scaffold=False)
+
+    def test_profile_workbook_refuses_to_write_into_reference_or_input(self):
+        repo = self.tmp / "repo2"
+        repo.mkdir()
+        make_repo(repo, str(self.ext), with_check=False)
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("openpyxl not installed")
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = 1
+        wb.save(str(self.p / "reference" / "Book.xlsx"))
+        for bad in (self.p / "reference", self.p / "input", self.p):
+            p = run([sys.executable, "tools/profile_workbook.py", str(self.p / "reference" / "Book.xlsx"), "--out", str(bad)], repo)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("Refusing to write", p.stderr)
+        self.assertEqual(sorted(x.name for x in (self.p / "reference").iterdir()), ["Book.xlsx"])
+        self.assertEqual(list((self.p / "input").iterdir()), [])
+        ok = run([sys.executable, "tools/profile_workbook.py", str(self.p / "reference" / "Book.xlsx")], repo)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertTrue((self.p / "validation" / "workbook_profile.json").is_file())
+
+    def test_every_kit_writer_goes_through_the_guard(self):
+        "No kit tool may open a file for writing under the data root without the guard helpers."
+        import re as _re
+        for f in [CHECKS / "check_common.py", CHECKS / "check_template.py", TPL / "tools" / "profile_workbook.py", TPL / "tools" / "scaffold_period.py",
+                  TPL / "tests" / "verification" / "verify_template.py"]:
+            text = f.read_text()
+            for m in _re.finditer(r"(?<![\w.])open\([^)]*[\"'][wax]b?[\"']|\.write_text\(|\.write_bytes\(", text):
+                line = text[:m.start()].count("\n") + 1
+                ctx = text.splitlines()[line - 1]
+                # allowed raw writers: the helpers themselves, the no-data-root fallbacks in profile_workbook, mc.save_history behind guard_write
+                self.assertTrue(f.name in ("check_common.py", "profile_workbook.py", "check_mapping_coverage.py") or "safe_" in ctx or "cc." in ctx,
+                                "%s:%d writes without the guard: %s" % (f.name, line, ctx.strip()))
+
+
+class ScaffoldPeriod(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name).resolve()
+        self.repo, self.ext = self.tmp / "repo", self.tmp / "SP" / "Finance Automation"
+        self.repo.mkdir()
+        self.ext.mkdir(parents=True)                                       # an EXISTING external root with NO example period in it
+        make_repo(self.repo, str(self.ext), with_check=False)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_first_period_on_an_external_root_without_an_example_folder(self):
+        self.assertFalse((self.ext / "_EXAMPLE Process").exists())
+        before = tree(self.repo)
+        p = run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        d = self.ext / "Demo" / "202612"
+        ex = TPL / "Automated Processes" / "_EXAMPLE Process" / "202601"
+        for rel in ("", "reference", "input", "output", "output/archive", "validation"):
+            stub = d / rel / "README.md"
+            self.assertTrue(stub.is_file(), rel)
+            self.assertEqual(stub.read_text(), (ex / rel / "README.md").read_text(), "built-in stub must equal the kit example: " + rel)
+        self.assertEqual((self.ext / "README.md").read_text(), (TPL / "Automated Processes" / "README.md").read_text())
+        self.assertEqual(sorted(x.name for x in d.iterdir()), ["README.md", "input", "output", "reference", "validation"])
+        self.assertEqual(tree(self.repo), before, "nothing in the repo")
+        self.assertNotIn(str(self.ext), p.stdout)                           # portable paths only
+        self.assertIn("<data_root>/Demo/202612/reference/README.md", p.stdout)
+        # idempotent: nothing overwritten, nothing new
+        (d / "reference" / "README.md").write_text("EDITED")
+        p2 = run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo)
+        self.assertEqual(p2.returncode, 0)
+        self.assertIn("Nothing to create", p2.stdout)
+        self.assertEqual((d / "reference" / "README.md").read_text(), "EDITED")
+
+    def test_dry_run_creates_nothing_and_refusals(self):
+        p = run([sys.executable, "tools/scaffold_period.py", "--period", "202612", "--dry-run"], self.repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("would create", p.stdout)
+        self.assertEqual(list(self.ext.iterdir()), [])
+        p = run([sys.executable, "tools/scaffold_period.py", "--period", "2026-12"], self.repo)
+        self.assertNotEqual(p.returncode, 0)
+        for bad in ("../x", "a/b", "_EXAMPLE", ".hidden", "x:y"):
+            p = run([sys.executable, "tools/scaffold_period.py", "--period", "202612", "--process", bad], self.repo)
+            self.assertNotEqual(p.returncode, 0, bad)
+        self.assertEqual(list(self.ext.iterdir()), [])
+        p = run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo, {"FLOWKB_DATA_ROOT": str(self.tmp / "unsynced" / "Root")})
+        self.assertNotEqual(p.returncode, 0)                                # an unsynced external root is never created
+        self.assertIn("Data root does not exist", p.stderr)
+        self.assertFalse((self.tmp / "unsynced").exists())
+
+    def test_in_repo_default_root_is_created_on_demand(self):
+        repo = self.tmp / "repo2"
+        repo.mkdir()
+        make_repo(repo, "Automated Processes", with_check=False)
+        p = run([sys.executable, "tools/scaffold_period.py", "--period", "202601"], repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((repo / "Automated Processes" / "Demo" / "202601" / "output" / "archive" / "README.md").is_file())
+
+    def test_audit_data_root(self):
+        run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo)
+        d = self.ext / "Demo" / "202612"
+        (d / "reference" / "Book.xlsx").write_text("x")
+        (d / "validation" / "a__202612__run01.csv").write_text("x")
+        (self.ext / "Demo" / "_history").mkdir()
+        (self.ext / "Demo" / "_history" / "k__keys.json").write_text("{}")
+        p = run([sys.executable, "tools/audit_data_root.py"], self.repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("clean", p.stdout)
+        (d / "validation" / "helper.py").write_text("x")                    # someone saved a script under the data root
+        (d / "notes.txt").write_text("x")
+        (d / "scratch").mkdir()
+        (self.ext / "stray.csv").write_text("x")
+        p = run([sys.executable, "tools/audit_data_root.py"], self.repo)
+        self.assertEqual(p.returncode, 1)
+        for want in ("validation/helper.py", "202612/notes.txt", "202612/scratch/", "<data_root>/stray.csv"):
+            self.assertIn(want, p.stdout)
+        self.assertNotIn(str(self.ext), p.stdout)
+        self.assertNotIn("Book.xlsx", p.stdout)
+
+
+class TableBounds(unittest.TestCase):
+    def setUp(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("openpyxl not installed")
+        from openpyxl.worksheet.table import Table
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name).resolve()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Report"
+        ws["A1"] = "Team report"                                           # a title above the table
+        ws.delete_rows(1, ws.max_row)
+        rows = [["Team report", None, None], [None, None, None], [None, None, None],
+                ["Team", "Sales", "Commission"], ["North", 100, 5], ["South", 200, 10], ["East", 300, 15],
+                [None, None, None], ["Control", "diff", None], ["check", 0.0, None], ["total", 600, 30]]
+        for r in rows:
+            ws.append(r)
+        t = Table(displayName="TeamSales", ref="A4:C7")
+        ws.add_table(t)
+        from openpyxl.workbook.defined_name import DefinedName
+        dn = DefinedName("TeamBlock", attr_text="Report!$A$4:$C$6")
+        try:
+            wb.defined_names["TeamBlock"] = dn
+        except TypeError:
+            wb.defined_names.append(dn)
+        self.path = self.tmp / "Book.xlsx"
+        wb.save(str(self.path))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def team_names(self, bounds, sheet="Report"):
+        rows, title = cc.read_xlsx_table(self.path, sheet, bounds)
+        return [r.get("team") for r in rows]
+
+    def test_default_reads_to_the_end_of_the_sheet_as_before(self):
+        rows, _ = cc.read_xlsx_table(self.path, "Report", "4")
+        self.assertEqual([r["team"] for r in rows], ["North", "South", "East", "Control", "check", "total"])   # the control block is read as data
+        self.assertEqual(cc.read_xlsx_table(self.path, "Report", "")[0][0]["team_report"], "Team")           # header row 1 (the title), blank rows skipped: unchanged behaviour
+
+    def test_stop_at_first_blank_row(self):
+        self.assertEqual(self.team_names("4:blank"), ["North", "South", "East"])
+
+    def test_explicit_end_row_and_range(self):
+        self.assertEqual(self.team_names("4:6"), ["North", "South"])
+        self.assertEqual(self.team_names("A4:C6"), ["North", "South"])
+        rows, _ = cc.read_xlsx_table(self.path, "Report", "A4:B7")
+        self.assertEqual(sorted(rows[0]), ["sales", "team"])                # only the columns in the range
+
+    def test_excel_table_and_named_range(self):
+        self.assertEqual(self.team_names("table:TeamSales"), ["North", "South", "East"])
+        self.assertEqual(self.team_names("table:TeamSales", sheet=""), ["North", "South", "East"])      # found without naming the sheet
+        self.assertEqual(self.team_names("name:TeamBlock", sheet=""), ["North", "South"])
+        with self.assertRaises(SystemExit):
+            cc.read_xlsx_table(self.path, "Report", "table:Nope")
+        with self.assertRaises(SystemExit):
+            cc.read_xlsx_table(self.path, "Report", "name:Nope")
+        with self.assertRaises(SystemExit):
+            cc.read_xlsx_table(self.path, "Report", "4:soon")
+
+    def test_specs_in_check_loader_and_verify_template(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        cfg = {"paths": {"data_root": "Automated Processes"}, "process": {"name": "P"}}
+        rows, meta = cc.load_rows(repo, "xlsx:%s#Report!4:blank" % self.path, cfg, "202610")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(meta["sheet"], "Report")
+        sys.path.insert(0, str(TPL / "tests" / "verification"))
+        import importlib
+        vt = importlib.import_module("verify_template")
+        rows, meta = vt.load_side(repo, "xlsx:%s#Report!4:blank" % self.path, cfg, "202610")
+        self.assertEqual([r["team"] for r in rows], ["North", "South", "East"])
+        rows, _ = vt.load_side(repo, "xlsx:%s#!table:TeamSales" % self.path, cfg, "202610")
+        self.assertEqual(len(rows), 3)
+        rows, _ = vt.load_side(repo, "xlsx:%s#Report!A4:C6" % self.path, cfg, "202610")
+        self.assertEqual(len(rows), 2)
+
+
+class KitText(unittest.TestCase):
+    "The agent-facing files carry the rules (these are what the model follows)."
+    G = TPL / ".github"
+
+    def test_agent_resolves_the_data_root_and_has_the_never_write_rule(self):
+        t = (self.G / "agents" / "excel-decomposer.agent.md").read_text()
+        self.assertNotIn("Confirm `Automated Processes/", t)
+        step5 = [l for l in t.splitlines() if l.startswith("5. Resolve the data root")][0]
+        for want in ("FLOWKB_DATA_ROOT", "DATA_ROOT", "paths.data_root", "Automated Processes", "do not create it"):
+            self.assertIn(want, step5)
+        self.assertIn("Never write to the data root", t)
+        self.assertIn("scaffold_period.py", t)
+        self.assertIn("audit_data_root.py", t)
+
+    def test_instructions_and_skills(self):
+        c = (self.G / "copilot-instructions.md").read_text()
+        self.assertIn("### Never write to the data root", c)
+        for want in ("reference/` and `input/` are read-only", "output/archive/", "scaffold_period.py", "audit_data_root.py", "_history", "safe_open"):
+            self.assertIn(want, c)
+        sk = (self.G / "skills" / "scaffold-period" / "SKILL.md").read_text()
+        self.assertIn("tools/scaffold_period.py", sk)
+        self.assertNotIn("copy from the kit's", sk)
+        self.assertIn("Never write to the data root", sk)
+        self.assertIn("guard_write", (self.G / "instructions" / "python.instructions.md").read_text())
+        self.assertIn("table:Name", (self.G / "skills" / "run-verification" / "SKILL.md").read_text())
+
+    def test_setup_scripts_install_the_new_tools(self):
+        for f in ("setup-client.sh", "setup-client.ps1"):
+            t = (KIT / f).read_text()
+            self.assertIn("tools/scaffold_period.py", t)
+            self.assertIn("tools/audit_data_root.py", t)
+            self.assertIn("reate", t)                                       # the create-data-root guard
+        self.assertIn("--create-data-root", (KIT / "setup-client.sh").read_text())
+        self.assertIn("CreateDataRoot", (KIT / "setup-client.ps1").read_text())
+
+
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
 class SetupSh(unittest.TestCase):
     def setUp(self):
@@ -501,7 +947,12 @@ class SetupSh(unittest.TestCase):
         return json.loads((self.repo / "flow.project.json").read_text())
 
     def test_absolute_external_root_non_interactive(self):
-        p = _setup_sh(self.repo, "--data-root", str(self.ext), "--yes")
+        p0 = _setup_sh(self.repo, "--data-root", str(self.ext), "--yes")           # root missing, no --create-data-root: warns and stops
+        self.assertNotEqual(p0.returncode, 0)
+        self.assertIn("was not created", p0.stderr + p0.stdout)
+        self.assertIn("probably not synced", p0.stderr + p0.stdout)
+        self.assertFalse(self.ext.exists(), "no stray local copy of an unsynced root")
+        p = _setup_sh(self.repo, "--data-root", str(self.ext), "--create-data-root", "--yes")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.cfg()["paths"]["data_root"], str(self.ext))
         for d in ("reference", "input", "output", "output/archive", "validation"):
@@ -518,6 +969,14 @@ class SetupSh(unittest.TestCase):
         # the kit's own resolver agrees, and the scaffold skill / scripts are installed
         r = run([sys.executable, "-c", "import sys; sys.path.insert(0,'tools/checks'); import check_common as c; cfg,root=c.load_cfg('flow.project.json'); print(c.resolve_data_root(cfg,root))"], self.repo)
         self.assertEqual(r.stdout.strip(), str(self.ext), r.stderr)
+        # the installed scaffold tool makes the next period (stubs built in) and the audit is clean
+        sc = run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo)
+        self.assertEqual(sc.returncode, 0, sc.stdout + sc.stderr)
+        self.assertTrue((self.ext / "Month End Claims" / "202612" / "input" / "README.md").is_file())
+        au = run([sys.executable, "tools/audit_data_root.py"], self.repo)
+        self.assertEqual(au.returncode, 0, au.stdout + au.stderr)
+        for d in ("202612",):
+            shutil.rmtree(self.ext / "Month End Claims" / d)
         # re-run is idempotent, and without --data-root the saved value is kept (no stray in-repo folder)
         before = tree(self.repo)
         p2 = _setup_sh(self.repo)
@@ -557,7 +1016,7 @@ class SetupSh(unittest.TestCase):
 
     def test_env_var_and_backslash_and_spaces_in_json(self):
         (self.ext.parent / "Site Two").mkdir()                              # only the last folder is created; its parent must exist
-        p = _setup_sh(self.repo, "--data-root", "$FLOWKB_T_OD/Site Two\\Processes \"q\"", "--yes", env={"FLOWKB_T_OD": str(self.ext.parent)})
+        p = _setup_sh(self.repo, "--data-root", "$FLOWKB_T_OD/Site Two\\Processes \"q\"", "--yes", "--create-data-root", env={"FLOWKB_T_OD": str(self.ext.parent)})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.cfg()["paths"]["data_root"], "$FLOWKB_T_OD/Site Two\\Processes \"q\"")     # saved as typed, escaped correctly
         self.assertTrue((self.ext.parent / "Site Two" / 'Processes "q"' / "Month End Claims" / "202611" / "input").is_dir())
@@ -603,7 +1062,10 @@ class SetupPs1(unittest.TestCase):
                    self.tmp, env, stdin=subprocess.DEVNULL, timeout=180)
 
     def test_external_default_and_inside(self):
-        p = self.ps("-DataRoot", str(self.ext), "-NonInteractive")
+        p0 = self.ps("-DataRoot", str(self.ext), "-NonInteractive")                  # missing external root: warns and stops
+        self.assertNotEqual(p0.returncode, 0)
+        self.assertFalse(self.ext.exists())
+        p = self.ps("-DataRoot", str(self.ext), "-NonInteractive", "-CreateDataRoot")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         cfg = json.loads((self.repo / "flow.project.json").read_text())
         self.assertEqual(cfg["paths"]["data_root"], str(self.ext))
@@ -624,7 +1086,7 @@ class SetupPs1(unittest.TestCase):
         # in-repo custom root, env var, spaces and quotes in the JSON value
         self.repo = self.tmp / "repo3"
         (self.ext.parent / "Site Two").mkdir()
-        p = self.ps("-DataRoot", "$FLOWKB_T_OD/Site Two/Processes \"q\"", "-NonInteractive", env={"FLOWKB_T_OD": str(self.ext.parent)})
+        p = self.ps("-DataRoot", "$FLOWKB_T_OD/Site Two/Processes \"q\"", "-NonInteractive", "-CreateDataRoot", env={"FLOWKB_T_OD": str(self.ext.parent)})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads((self.repo / "flow.project.json").read_text())["paths"]["data_root"], "$FLOWKB_T_OD/Site Two/Processes \"q\"")
         self.repo = self.tmp / "repo4"

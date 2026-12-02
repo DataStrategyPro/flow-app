@@ -237,6 +237,25 @@ def default_out(wb, period=None):
     return cc.validation_dir(cfg, root, str(period))
 
 
+def write_profile(out, r):
+    """Write workbook_profile.{json,md} to `out`. Under the data root only validation/ may be written (check_common.guard_write):
+    --out pointing at reference/, input/ or a code location is refused. Outside the data root the folder is the caller's choice."""
+    try:
+        import check_common as cc
+        cfg, root = cc.load_cfg(__file__)
+    except (ImportError, SystemExit):
+        cc = cfg = root = None
+    files = {"workbook_profile.json": json.dumps(r, indent=2, ensure_ascii=False), "workbook_profile.md": to_markdown(r)}
+    if cc:
+        cc.safe_mkdir(out, cfg, root)
+        for name, text in files.items():
+            cc.safe_write_text(out / name, text, cfg, root)
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (out / name).write_text(text, encoding="utf8")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workbook")
@@ -250,10 +269,8 @@ def main(argv=None):
     if not wb.is_file():
         sys.exit("Workbook not found: %s" % wb)
     out = Path(a.out) if a.out else default_out(wb, a.period)
-    out.mkdir(parents=True, exist_ok=True)
     r = profile(wb, headers=a.headers, formulas=not a.no_formulas, max_samples=a.max_formula_samples)
-    (out / "workbook_profile.json").write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf8")
-    (out / "workbook_profile.md").write_text(to_markdown(r), encoding="utf8")
+    write_profile(out, r)
     print("Profiled %d sheets, %d named ranges, %d external links. Written to %s" % (
         len(r["sheets"]), len(r["named_ranges"]), len(r["external_links"]), out))
     for e in r["sheets"]:

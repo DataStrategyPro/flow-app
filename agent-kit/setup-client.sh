@@ -8,10 +8,12 @@
 #          [--period YYYYMM] [--process-name NAME] [--slug slug] [--force] [--skip-verify]
 #          (--project-id and --project-name are accepted as aliases of --process-id and --process-name)
 #          [--remove-old-prompts]   (delete the kit's old .github/prompts/*.prompt.md; the skills replace them)
-#          [--data-root PATH] [--yes|--non-interactive]
+#          [--data-root PATH] [--create-data-root] [--yes|--non-interactive]
 #          --data-root: where client data lives. Default "Automated Processes" under the repo (gitignored). Or an external folder
 #          such as a OneDrive-mapped SharePoint root ('~', $VAR, ${VAR} and %VAR% are expanded; the text you give is what is saved
 #          in flow.project.json, so prefer e.g. '%OneDrive%/Site/Automated Processes' or set FLOWKB_DATA_ROOT per machine).
+#          A missing EXTERNAL root is not created silently (an unsynced OneDrive folder would become a stray local copy):
+#          add --create-data-root, or answer yes at the prompt.
 #          Layout under it: <data-root>/<process>/<YYYYMM>/{reference,input,output,output/archive,validation}.
 #          Without --data-root, a terminal is asked; --yes / --non-interactive (or no terminal) takes the default.
 # Env:   FLOWKB_MCP_TOKEN must be set (not passed as an argument). FLOWKB_DATA_ROOT (or DATA_ROOT) overrides paths.data_root at run time.
@@ -19,7 +21,7 @@ set -euo pipefail
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TPL="$KIT/template"
-REPO=""; FLOW_URL=""; PROJECT_ID=""; PROCESS=""; PERIOD="$(date +%Y%m)"; PNAME=""; CLIENT=""; SLUG=""; FORCE=0; SKIP=0; LIST=0; RMPROMPTS=0; DATA_ROOT_ARG=""; DATA_ROOT_SET=0; NONINT=0
+REPO=""; FLOW_URL=""; PROJECT_ID=""; PROCESS=""; PERIOD="$(date +%Y%m)"; PNAME=""; CLIENT=""; SLUG=""; FORCE=0; SKIP=0; LIST=0; RMPROMPTS=0; DATA_ROOT_ARG=""; DATA_ROOT_SET=0; NONINT=0; CREATE_ROOT=0
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN:  $*" >&2; }
@@ -40,6 +42,7 @@ while [ $# -gt 0 ]; do
     --remove-old-prompts) RMPROMPTS=1; shift;;
     --data-root) [ $# -ge 2 ] || die "--data-root needs a path"; DATA_ROOT_ARG="$2"; DATA_ROOT_SET=1; shift 2;;
     --data-root=*) DATA_ROOT_ARG="${1#--data-root=}"; DATA_ROOT_SET=1; shift;;
+    --create-data-root) CREATE_ROOT=1; shift;;
     --yes|-y|--non-interactive) NONINT=1; shift;;
     --skip-verify) SKIP=1; shift;;
     --list-processes|--list-projects) LIST=1; shift;;
@@ -218,7 +221,13 @@ if under "$DR_ABS" "$REAL_REPO"; then DR_INSIDE=1; else DR_INSIDE=0; fi
 if [ "$DR_ABS" = "$REAL_REPO" ]; then die "The data root must not be the repo root itself."; fi
 if [ ! -d "$DR_ABS" ]; then
   if [ "$DR_INSIDE" -eq 1 ]; then mkdir -p "$DR_ABS"
-  elif [ -d "$(dirname "$DR_ABS")" ]; then mkdir "$DR_ABS" && info "created data root folder: $DR_ABS"
+  elif [ -d "$(dirname "$DR_ABS")" ]; then
+    warn "The external data root '$DR_ABS' does not exist yet (its parent does). If it should already be there (a OneDrive / SharePoint library), it is probably not synced: creating it would leave a stray local folder that never syncs."
+    if [ "$CREATE_ROOT" -eq 1 ]; then CREATE_OK=yes
+    elif [ "$NONINT" -eq 0 ] && [ -t 0 ]; then printf 'Create this new folder? Type yes to create it: '; read -r CREATE_OK || CREATE_OK=""
+    else CREATE_OK=no; fi
+    [ "$CREATE_OK" = "yes" ] || die "Data root '$DR_ABS' was not created. Check that the OneDrive / SharePoint folder is synced, or re-run with --create-data-root if this really is a new folder."
+    mkdir "$DR_ABS" && info "created data root folder: $DR_ABS"
   else die "Data root '$DR_ABS' does not exist and neither does its parent. Is the OneDrive / SharePoint folder synced? Create it first, or fix --data-root."; fi
 fi
 DR_PHYS="$(cd "$DR_ABS" && pwd -P)"                  # authoritative (symlinks resolved)
@@ -255,7 +264,7 @@ sub_url() { sed "s#__FLOW_MCP_URL__#$FLOW_URL#g" "$1" > "$2"; }
 for f in .github/agents/excel-decomposer.agent.md .github/instructions/sql.instructions.md .github/instructions/python.instructions.md \
          .github/skills/decompose-workbook/SKILL.md .github/skills/replicate-input/SKILL.md .github/skills/run-verification/SKILL.md \
          .github/skills/scaffold-period/SKILL.md .github/skills/flow-status/SKILL.md .github/skills/build-checks/SKILL.md \
-         tools/profile_workbook.py tools/requirements.txt tests/verification/verify_template.py \
+         tools/profile_workbook.py tools/scaffold_period.py tools/audit_data_root.py tools/requirements.txt tests/verification/verify_template.py \
          tools/checks/check_common.py tools/checks/check_accounting.py tools/checks/check_mapping_coverage.py tools/checks/check_template.py \
          src/README.md sql/README.md tests/verification/README.md; do
   put "$TPL/$f" "$f"

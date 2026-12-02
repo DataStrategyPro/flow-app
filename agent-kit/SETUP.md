@@ -66,7 +66,8 @@ It copies the agent, instructions, skills (`.github/skills/`), `.mcp.json`, `.vs
 - `echo` of the token is not in any file: `git grep -n "Bearer " -- ':!*.md'` finds only `${...}` references.
 - The database login is read-only: ask the DBA, or try a harmless `CREATE TABLE` in a scratch schema and expect a refusal.
 - In Flow the agent's first nodes appear as **proposed** in the Review queue; approve them there.
-- `python tools/profile_workbook.py "<workbook>"` writes `<data root>/<Process>/<period>/validation/workbook_profile.md` with no cell values (not next to the workbook, not in the repo when the data root is external).
+- Setup refuses to create a missing external data root (an unsynced OneDrive folder) unless you pass `--create-data-root` (`-CreateDataRoot`) or answer `yes`; if it stops, check that the library is synced first.
+- `python tools/profile_workbook.py "<workbook>"` writes `<data root>/<Process>/<period>/validation/workbook_profile.md` with no cell values (not next to the workbook, not in the repo when the data root is external). `python tools/audit_data_root.py` lists anything that should not be under the data root (code files, loose files, unexpected folders); it should print "clean". The agent never writes there itself: new periods come from `/scaffold-period` (`tools/scaffold_period.py`).
 
 ## Troubleshooting
 | Symptom | Fix |

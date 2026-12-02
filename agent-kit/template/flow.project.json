@@ -39,7 +39,8 @@
     "key_hash_salt_env_var": "ROW_HASH_SALT",
     "key_hash_length": 12,
     "mask_columns": [],
-    "mask_text_values": true
+    "mask_text_values": true,
+    "redact_reason_text": null
   },
   "verification": {
     "tolerance": 0.005,

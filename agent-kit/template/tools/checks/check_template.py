@@ -24,6 +24,9 @@ Each check writes, in `<data_root>/<process>/<period>/validation/` (outside the 
     <slug>__<period>__runNN.csv        every compared item
     <slug>__<period>__runNN.flow.json  the capped, masked payload for the `record_run` tool
     <slug>__<period>__runNN.md         a short human summary
+The stale-mapping check (mapping_coverage with "history": True) also keeps `<data_root>/<process>/_history/<slug>__keys.json` (local).
+When row_results.hash_row_keys or mask_columns is on, the reason text in the .flow.json has raw keys and amounts replaced (hashed like the
+keys, or ***); the local .csv and .md keep full detail. Writes under the data root are checked by check_common.guard_write.
 The agent then calls `record_run` with the .flow.json contents (the script never contacts Flow itself). Never edit data or widen
 a tolerance to make a check pass; change thresholds only with the consultant's written approval and log it in the run message.
 """
@@ -44,7 +47,7 @@ for cand in [HERE.parent] + list(HERE.parents):
 
 import check_accounting as acc          # noqa: E402
 import check_mapping_coverage as mc     # noqa: E402
-from check_common import load_cfg, load_rows, validation_dir, write_outputs   # noqa: E402
+from check_common import (guard_write, history_paths, load_cfg, load_rows, safe_mkdir, write_outputs)   # noqa: E402
 
 # Which positional data sets each function takes (data -> first, data2 -> second).
 INPUTS = {
@@ -93,13 +96,16 @@ def run_one(entry, cfg, root, period, message, script):
         metas.append(meta)
     hist_path = None
     if params.pop("history", False) and entry["check"] == "mapping_coverage":
-        vdir = validation_dir(cfg, root, period, create=True)
-        hist_path = vdir.parent.parent / ("%s__keys.json" % entry["slug"])   # one file per check, kept across periods, in the process folder (local)
-        params["history"] = mc.load_history(hist_path)
+        # one file per check, kept across periods, local: <data_root>/<process>/_history/<slug>__keys.json. A file at the old place
+        # (<process>/<slug>__keys.json) is read when there is no new one yet; it is left where it is (never deleted).
+        hist_path, hist_read = history_paths(cfg, root, entry["slug"])
+        params["history"] = mc.load_history(hist_read)
         params["period"] = period
     res = func(**params)
     res.name = entry["slug"]
     if hist_path is not None:
+        guard_write(hist_path, cfg, root)
+        safe_mkdir(hist_path.parent, cfg, root)
         mc.save_history(hist_path, params["history"], period, {str(r.get(params["data_key_col"], "")).strip() for r in params["data_rows"]})
     payload, stem = write_outputs(res, cfg, root, period, entry.get("node_id") or None, script, message, *(metas + [None, None])[:2])
     return res, payload, stem

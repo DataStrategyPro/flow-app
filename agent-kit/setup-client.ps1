@@ -8,6 +8,7 @@
   -DataRoot: where client data lives. Default "Automated Processes" inside the repo (gitignored). Or an external folder such as a
   OneDrive-mapped SharePoint root, e.g. -DataRoot "%OneDrive%\Site\Automated Processes" (~, $VAR, ${VAR} and %VAR% are expanded;
   the text you give is what is saved in flow.project.json, so prefer a variable, or set FLOWKB_DATA_ROOT per machine).
+  A missing EXTERNAL root is not created silently (an unsynced OneDrive folder would become a stray local copy): add -CreateDataRoot, or answer yes at the prompt.
   Layout under it: <DataRoot>\<process>\<YYYYMM>\{reference,input,output,output\archive,validation}. Without -DataRoot a terminal
   is asked; -NonInteractive (alias -Yes), or no terminal, takes the default. FLOWKB_DATA_ROOT (or DATA_ROOT) overrides it at run time.
 .EXAMPLE
@@ -29,6 +30,7 @@ param(
   [switch]$RemoveOldPrompts,
   [switch]$SkipVerify,
   [string]$DataRoot = '',
+  [switch]$CreateDataRoot,
   [Alias('Yes')][switch]$NonInteractive,
   [Alias('ListProjects')][switch]$ListProcesses
 )
@@ -164,7 +166,14 @@ if ($drFull.Equals($Repo.TrimEnd('\', '/'), $StrCmp)) { Fail 'The data root must
 $DrInside = Test-Under $drFull $Repo
 if (-not (Test-Path -LiteralPath $drFull)) {
   if ($DrInside) { New-Item -ItemType Directory -Path $drFull -Force | Out-Null }
-  elseif (Test-Path -LiteralPath (Split-Path -Parent $drFull)) { New-Item -ItemType Directory -Path $drFull | Out-Null; Info "created data root folder: $drFull" }
+  elseif (Test-Path -LiteralPath (Split-Path -Parent $drFull)) {
+    Warn "The external data root '$drFull' does not exist yet (its parent does). If it should already be there (a OneDrive / SharePoint library), it is probably not synced: creating it would leave a stray local folder that never syncs."
+    $createOk = $false
+    if ($CreateDataRoot) { $createOk = $true }
+    elseif (-not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) { $createOk = ((Read-Host 'Create this new folder? Type yes to create it') -eq 'yes') }
+    if (-not $createOk) { Fail "Data root '$drFull' was not created. Check that the OneDrive / SharePoint folder is synced, or re-run with -CreateDataRoot if this really is a new folder." }
+    New-Item -ItemType Directory -Path $drFull | Out-Null; Info "created data root folder: $drFull"
+  }
   else { Fail "Data root '$drFull' does not exist and neither does its parent. Is the OneDrive / SharePoint folder synced? Create it first, or fix -DataRoot." }
 }
 $DrPhys = (Resolve-Path -LiteralPath $drFull).Path.TrimEnd('\', '/')
@@ -198,7 +207,7 @@ $static = @(
   '.github/agents/excel-decomposer.agent.md', '.github/instructions/sql.instructions.md', '.github/instructions/python.instructions.md',
   '.github/skills/decompose-workbook/SKILL.md', '.github/skills/replicate-input/SKILL.md', '.github/skills/run-verification/SKILL.md',
   '.github/skills/scaffold-period/SKILL.md', '.github/skills/flow-status/SKILL.md', '.github/skills/build-checks/SKILL.md',
-  'tools/profile_workbook.py', 'tools/requirements.txt', 'tests/verification/verify_template.py',
+  'tools/profile_workbook.py', 'tools/scaffold_period.py', 'tools/audit_data_root.py', 'tools/requirements.txt', 'tests/verification/verify_template.py',
   'tools/checks/check_common.py', 'tools/checks/check_accounting.py', 'tools/checks/check_mapping_coverage.py', 'tools/checks/check_template.py',
   'src/README.md', 'sql/README.md', 'tests/verification/README.md')
 foreach ($f in $static) { Put $f $f }
