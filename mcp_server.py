@@ -84,7 +84,7 @@ NODE_COLS = {
 NODE_TYPES_ENUM = list(core.NODE_TYPES)
 LINK_PROPS = {
     "kind": S("Link kind", core.LINK_KINDS), "label": S("Short label"),
-    "url": S("Web URL or a file path, e.g. Automated Processes/<process>/<YYYYMM>/input/file.xlsx"),
+    "url": S("Web URL or a portable file path, e.g. <data_root>/<process>/<YYYYMM>/input/file.xlsx (never a local absolute path)"),
     "repo": S("code: GitHub repo as owner/name or URL"), "repo_path": S("code: path inside the repo"),
     "commit_sha": S("code: commit"), "period": PERIOD, "notes": S("Notes"), "actor": ACTOR,
 }

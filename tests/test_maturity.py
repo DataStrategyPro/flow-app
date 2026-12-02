@@ -291,6 +291,52 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(core.connect().execute("SELECT COUNT(*) FROM nodes").fetchone()[0], n)
 
 
+class AppFixes(unittest.TestCase):
+    "Changes after the end-to-end mock run: no server file paths to agents; approving an agent's system clears 'added by agent'."
+    def setUp(self):
+        new_db()
+        core.init_db(seed=False)
+        self.pid = mk_process()
+
+    def test_schema_and_health_do_not_expose_the_database_path(self):
+        import mcp_server as m
+        db = core.DB_PATH
+        for out in (m.run_tool("get_schema", {}, "copilot-excel-decomposer"), m.run_tool("health", {}, "copilot-excel-decomposer"),
+                    call(core.h_schema), call(core.h_health)):
+            text = json.dumps(out)
+            self.assertNotIn("db_path", text)
+            self.assertNotIn(db, text)
+            self.assertNotIn(os.path.basename(db), text)
+            self.assertNotIn(os.path.dirname(db), text)
+        self.assertIn("node_types", m.run_tool("get_schema", {}, "x"))         # the rest of the schema is untouched
+        self.assertNotIn("Automated Processes", json.dumps(m.TOOL_MAP["add_link"], default=str) + json.dumps(core.SOURCE_FIELDS, default=str))
+
+    def test_approving_an_agent_proposed_system_clears_the_added_by_agent_flag(self):
+        agent = {"_actor": ["copilot-excel-decomposer"]}
+        call(sysm.h_create_system, (), agent, {"name": "Salesforce", "kind": "other", "process_id": self.pid})
+        call(sysm.h_create_system, (), agent, {"name": "Anaplan", "process_id": self.pid})
+        call(sysm.h_create_system, (), {}, {"name": "Workday", "kind": "other"})                  # a person's own: never flagged
+        mine = ("Anaplan", "Salesforce", "Workday")
+        flags = lambda: {x["name"]: x["agent_added"] for x in call(sysm.h_list_systems)["systems"] if x["name"] in mine}      # noqa: E731
+        self.assertEqual(flags(), {"Anaplan": True, "Salesforce": True, "Workday": False})
+        self.assertFalse(any(x["agent_added"] for x in call(sysm.h_list_systems)["systems"] if x["name"] not in mine))    # seeded ones never
+        ev = core.connect().execute("SELECT id, detail FROM lifecycle_events WHERE event='system_added' AND review_state='proposed' ORDER BY id").fetchall()
+        self.assertEqual(len(ev), 2)
+        sf = [e["id"] for e in ev if "Salesforce" in e["detail"]][0]
+        call(core.h_approve_event, (str(sf),), {}, {})
+        self.assertEqual(flags(), {"Anaplan": True, "Salesforce": False, "Workday": False})       # only the approved one is cleared
+        sf_id = [x["id"] for x in call(sysm.h_list_systems)["systems"] if x["name"] == "Salesforce"][0]
+        self.assertFalse(call(sysm.h_get_system, (str(sf_id),))["system"]["agent_added"])
+        call(core.h_approve_all, (str(self.pid),), {}, {})
+        self.assertEqual(flags(), {"Anaplan": False, "Salesforce": False, "Workday": False})
+        got = {x["name"]: x["created_by"] for x in call(sysm.h_list_systems)["systems"]}
+        self.assertEqual(got["Salesforce"], "copilot-excel-decomposer")                        # provenance is kept
+
+    def test_a_system_with_no_review_item_stays_flagged(self):
+        call(sysm.h_create_system, (), {"_actor": ["copilot-excel-decomposer"]}, {"name": "Orphan"})     # no process context: nothing to approve
+        self.assertTrue([x for x in call(sysm.h_list_systems)["systems"] if x["name"] == "Orphan"][0]["agent_added"])
+
+
 class Mcp(unittest.TestCase):
     def test_tools_registered_and_kit_allowlists_in_sync(self):
         import mcp_server as m

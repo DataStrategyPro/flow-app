@@ -14,6 +14,7 @@ links hang off the input record, replacing an Excel extract with a warehouse fee
 This module: system CRUD and feeds, bulk link, and the by-system rollup ("SAP feeds 6 manual sheets across 4 processes;
 2 already go via Google BigQuery").
 """
+import json
 from collections import deque
 
 import flowkb_core as core
@@ -67,12 +68,26 @@ def _feeds(G, i):
     return nm(G["up"][i]), nm(G["down"][i])
 
 
-def _present(conn, G, r, counts=None):
+def _approved_system_names(conn):
+    "Names of systems whose 'system_added' proposal a person has approved in the review queue."
+    out = set()
+    for e in conn.execute("SELECT detail FROM lifecycle_events WHERE event = 'system_added' AND review_state = 'approved'"):
+        try:
+            out.add(str((json.loads(e["detail"]) or {}).get("system", "")).lower())
+        except (TypeError, ValueError, AttributeError):
+            pass
+    out.discard("")
+    return out
+
+
+def _present(conn, G, r, counts=None, approved=None):
     d = row_dict(r)
     d["kind_label"] = core.SYSTEM_KIND_LABELS.get(d["kind"], d["kind"])
     d["feeds_from"], d["feeds_to"] = _feeds(G, r["id"])
     d["feeds_from_ids"], d["feeds_to_ids"] = sorted(G["up"][r["id"]]), sorted(G["down"][r["id"]])
-    d["agent_added"] = d["created_by"] not in ("user", "system", "import")
+    # "added by agent: check it is right" stays until a person approves the agent's 'system_added' proposal in the review queue
+    by_agent = d["created_by"] not in ("user", "system", "import")
+    d["agent_added"] = by_agent and d["name"].lower() not in (_approved_system_names(conn) if approved is None else approved)
     direct = sum(1 for s, ids in G["links"].items() if r["id"] in ids)
     d["inputs_direct"] = direct
     d.update({"sheets": 0, "manual": 0, "moving": 0, "automated": 0, "eliminated": 0, "via_warehouse": 0, "processes_count": 0})
@@ -86,7 +101,8 @@ def h_list_systems(conn, g, q, b):
     roll = _rollup(conn, G, all_systems=True)
     counts = {x["id"]: {k: x[k] for k in ("sheets", "manual", "moving", "automated", "eliminated", "via_warehouse", "processes_count")}
               for x in roll["systems"]}
-    systems = [_present(conn, G, r, counts) for r in conn.execute("SELECT * FROM systems ORDER BY name COLLATE NOCASE")]
+    approved = _approved_system_names(conn)
+    systems = [_present(conn, G, r, counts, approved) for r in conn.execute("SELECT * FROM systems ORDER BY name COLLATE NOCASE")]
     return {"systems": systems, "feeds": [{"id": e["id"], "from_id": e["from_id"], "to_id": e["to_id"],
                                            "from": G["systems"][e["from_id"]]["name"], "to": G["systems"][e["to_id"]]["name"],
                                            "method": e["method"], "note": e["note"]} for e in G["edges"]],
