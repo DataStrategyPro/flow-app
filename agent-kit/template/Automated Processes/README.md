@@ -1,6 +1,6 @@
 # Automated Processes
 
-Client data root. Everything here is gitignored except README stubs. Structure:
+Client data root (`paths.data_root` in `flow.project.json`, or env var `FLOWKB_DATA_ROOT` / `DATA_ROOT`). It is either this folder inside the repo (gitignored except README stubs) or an external folder such as a OneDrive-mapped SharePoint root, in which case it is not in the repo at all. The same structure applies to every process, and a file's role is read from the folder it sits in:
 
 `<Process Name>/<YYYYMM>/reference | validation | input | output (+ output/archive)`
 

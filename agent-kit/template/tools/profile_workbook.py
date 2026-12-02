@@ -6,8 +6,12 @@ By default NO cell values are written (only counts, sheet names, addresses, form
 contain literals; use --no-formulas to leave it out. Use --headers to include the first non-empty text row of
 each sheet (these may be sensitive).
 
-Usage:  python tools/profile_workbook.py "<workbook.xlsx>" [--out DIR] [--headers] [--no-formulas] [--max-formula-samples N]
-Output: <DIR>/workbook_profile.json and .md  (default DIR = the workbook's sibling ../validation folder)
+Usage:  python tools/profile_workbook.py "<workbook.xlsx>" [--out DIR] [--period YYYYMM] [--headers] [--no-formulas] [--max-formula-samples N]
+Output: <DIR>/workbook_profile.json and .md
+Default DIR = <data_root>/<process>/<period>/validation, where the data root comes from the env var FLOWKB_DATA_ROOT (or
+DATA_ROOT), else paths.data_root in flow.project.json, else "Automated Processes" (tools/checks/check_common.py). When the workbook
+already sits in <data_root>/<process>/<YYYYMM>/reference/ its own process and period are used; otherwise process.name and --period
+(default process.period) from flow.project.json. The profile never lands next to the workbook or in a tracked folder.
 """
 import argparse
 import hashlib
@@ -17,6 +21,14 @@ import sys
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
+
+for _c in [Path(__file__).resolve().parent] + list(Path(__file__).resolve().parents) + [Path.cwd()] + list(Path.cwd().parents):
+    if (_c / "checks" / "check_common.py").is_file():
+        sys.path.insert(0, str(_c / "checks"))
+        break
+    if (_c / "tools" / "checks" / "check_common.py").is_file():
+        sys.path.insert(0, str(_c / "tools" / "checks"))
+        break
 
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -209,10 +221,27 @@ def to_markdown(r):
     return "\n".join(L) + "\n"
 
 
+def default_out(wb, period=None):
+    "<data_root>/<process>/<period>/validation, resolved through the shared data-root resolver (no ../.. guessing)."
+    try:
+        import check_common as cc
+    except ImportError:
+        sys.exit("tools/checks/check_common.py not found: pass --out DIR, or run this from the client repo (see setup-client).")
+    cfg, root = cc.load_cfg(__file__)
+    proc, per, _role = cc.locate(wb.resolve(), cfg, root)
+    if proc and per and proc == cfg["process"]["name"]:
+        period = per                                  # the workbook already sits in <data_root>/<process>/<period>/...
+    period = period or cfg["process"].get("period")
+    if not period or not re.fullmatch(r"\d{6}", str(period)):
+        sys.exit("period must be YYYYMM (pass --period)")
+    return cc.validation_dir(cfg, root, str(period))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workbook")
-    ap.add_argument("--out", help="output folder (default: ../validation next to the workbook's folder)")
+    ap.add_argument("--out", help="output folder (default: <data_root>/<process>/<period>/validation)")
+    ap.add_argument("--period", help="YYYYMM for the default output folder when the workbook is not inside <data_root>/<process>/<period>/ (default: process.period)")
     ap.add_argument("--headers", action="store_true", help="include the first text row of each sheet (may be sensitive)")
     ap.add_argument("--no-formulas", action="store_true", help="omit formula text samples")
     ap.add_argument("--max-formula-samples", type=int, default=5)
@@ -220,7 +249,7 @@ def main(argv=None):
     wb = Path(a.workbook)
     if not wb.is_file():
         sys.exit("Workbook not found: %s" % wb)
-    out = Path(a.out) if a.out else wb.resolve().parent.parent / "validation"
+    out = Path(a.out) if a.out else default_out(wb, a.period)
     out.mkdir(parents=True, exist_ok=True)
     r = profile(wb, headers=a.headers, formulas=not a.no_formulas, max_samples=a.max_formula_samples)
     (out / "workbook_profile.json").write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf8")

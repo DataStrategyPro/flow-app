@@ -37,10 +37,18 @@ Create (or clone) the client's repo, then run the script from the Flow repo. It 
 .\agent-kit\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 `
     -ProcessId 3 -Process "Month End Claims" -Period 202611
 ```
-It copies the agent, instructions, skills (`.github/skills/`), `.mcp.json`, `.vscode/mcp.json`, the `.gitignore` block and tools, makes `Automated Processes/<Process>/<period>/{reference,validation,input,output/archive}`, and writes `flow.project.json` (the Flow process name comes from Flow, so it cannot be mistyped). `--project-id` / `--project-name` still work as aliases. Existing files are kept unless you add `--force` / `-Force`. Nothing is committed.
+**Where the client data lives.** By default under `Automated Processes/` inside the repo (gitignored). To keep it outside the repo, point setup at ONE root folder, usually the OneDrive-mapped SharePoint library for the client; every process then gets the same structure under it:
+```bash
+./agent-kit/setup-client.sh ... --data-root "$HOME/OneDrive - Org/Site/Automated Processes" --yes
+```
+```powershell
+.\agent-kit\setup-client.ps1 ... -DataRoot "%OneDrive%\Site\Automated Processes" -NonInteractive
+```
+Without `--data-root` / `-DataRoot`, setup asks in a terminal and uses the default when there is none (or with `--yes` / `-NonInteractive`). The path may be relative (to the repo root) or absolute, and may use `~`, `$VAR`, `${VAR}` and `%VAR%`; the text you give is saved as `paths.data_root` in `flow.project.json`, so give a variable such as `%OneDrive%` where you can. A path that does not exist and has no existing parent (OneDrive not synced) is refused. **Per machine**, set env var `FLOWKB_DATA_ROOT` (or `DATA_ROOT`) to override the saved value without editing the file: env var, then `paths.data_root`, then `Automated Processes`.
+It copies the agent, instructions, skills (`.github/skills/`), `.mcp.json`, `.vscode/mcp.json`, the `.gitignore` block and tools, makes `<data root>/<Process>/<period>/{reference,validation,input,output,output/archive}`, adds the `.gitignore` rule for the data root only when it is inside the repo, and writes `flow.project.json` (the Flow process name comes from Flow, so it cannot be mistyped). `--project-id` / `--project-name` still work as aliases. Existing files are kept unless you add `--force` / `-Force`. Nothing is committed.
 
 ## 5. Add the data and set secrets
-1. Put the original workbook and any process notes in `Automated Processes/<Process>/<period>/reference/`. Monthly Excel inputs that cannot come from a database go in `input/`.
+1. Put the original workbook and any process notes in `<data root>/<Process>/<period>/reference/` (default data root: `Automated Processes/` in the repo). Monthly Excel inputs that cannot come from a database go in `input/`.
 2. Set the read-only database connection string as env var `DB_DSN_READONLY` (or whatever `database.dsn_env_var` says), from your secret store, never in a file.
 3. `pip install -r tools/requirements.txt` in the client repo (plus the database driver; adapt `get_connection()` in the verification template).
 4. Optional, per client: to send hashed row keys instead of real ones, set `"hash_row_keys": true` under `row_results` in `flow.project.json` and put a secret of 16+ characters in env var `ROW_HASH_SALT` (the same value for every run of this client; keep it in your secret store, never in a file). See `docs/DEPLOYING-FLOW.md` for looking a key up locally. Also consider turning on **Row-result privacy** (masking) for the process in Flow's process settings panel.
@@ -54,11 +62,11 @@ It copies the agent, instructions, skills (`.github/skills/`), `.mcp.json`, `.vs
 
 ## 7. First-run checks (all must pass before real data is used)
 - The agent prints the banner `Flow <url> | process <id> "<name>" | folder "<name>" | period <YYYYMM>` and it is the right Flow process. A deliberately wrong `process_id` in `flow.project.json` makes it print `STOP: Flow process mismatch` and stop.
-- `git status` shows no spreadsheets or anything under `Automated Processes/` except README stubs. `git check-ignore -v "Automated Processes/<Process>/<period>/reference/x.xlsx"` names the `.gitignore` rule.
+- `git status` shows no spreadsheets or client data. With the default in-repo data root, nothing under `Automated Processes/` except README stubs, and `git check-ignore -v "Automated Processes/<Process>/<period>/reference/x.xlsx"` names the `.gitignore` rule; with an external data root there is no data folder in the repo at all (`flow.project.json` holds the data root path, a machine-specific value: prefer `%OneDrive%`-style variables or set `FLOWKB_DATA_ROOT` per machine).
 - `echo` of the token is not in any file: `git grep -n "Bearer " -- ':!*.md'` finds only `${...}` references.
 - The database login is read-only: ask the DBA, or try a harmless `CREATE TABLE` in a scratch schema and expect a refusal.
 - In Flow the agent's first nodes appear as **proposed** in the Review queue; approve them there.
-- `python tools/profile_workbook.py "<workbook>"` writes `validation/workbook_profile.md` with no cell values.
+- `python tools/profile_workbook.py "<workbook>"` writes `<data root>/<Process>/<period>/validation/workbook_profile.md` with no cell values (not next to the workbook, not in the repo when the data root is external).
 
 ## Troubleshooting
 | Symptom | Fix |

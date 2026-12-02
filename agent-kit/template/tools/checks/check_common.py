@@ -5,7 +5,8 @@ and returns a `Result`. Every compared item becomes a row: key, left, right, sta
 diagnosed from the row, and Flow's check node gets a run per period in exactly the shape `record_run` expects.
 
 Nothing here reads or prints credentials, and nothing is sent anywhere: payloads are written as files for the agent to
-pass to the `record_run` MCP tool. Full, unmasked results stay in the period's `validation/` folder (gitignored).
+pass to the `record_run` MCP tool. Full, unmasked results stay in the period's `validation/` folder under the data root
+(outside the repo when `paths.data_root` is external; gitignored when it is inside).
 """
 import csv
 import datetime as dt
@@ -154,6 +155,180 @@ def load_cfg(start=None):
     sys.exit("flow.project.json not found")
 
 
+# ---- data root: where client data lives (inside the repo by default, or an external / OneDrive-mapped SharePoint folder) ------
+# One resolver for every script (check_, verify_, profile_workbook, scaffolding). Precedence: env > config > default.
+#   1. env var FLOWKB_DATA_ROOT (primary), else DATA_ROOT (accepted alias)   per machine, no config edit needed
+#   2. flow.project.json  paths.data_root                                    written by setup-client at setup
+#   3. "Automated Processes" under the repo root                             the original in-repo default
+# The value may use ~, $VAR, ${VAR} and %VAR% (e.g. %OneDrive%\Site\Processes). A relative value resolves against the repo
+# root; an absolute value is used as is. Layout under it (the same for every process):
+#   <data_root>/<process>/<YYYYMM>/{reference, input, output, output/archive, validation}
+# A file's role is read from the folder it sits in (infer_role), never from per-file configuration.
+DATA_ROOT_ENV = "FLOWKB_DATA_ROOT"
+DATA_ROOT_ENV_ALIASES = ("DATA_ROOT",)
+DEFAULT_DATA_ROOT = "Automated Processes"
+ROLE_FOLDERS = ("reference", "input", "output", "validation")      # "archive" is output/archive
+ROLES = ROLE_FOLDERS + ("archive",)
+_WIN_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//[^/])")           # C:\x, C:/x, \\server\share
+
+
+def _expand_text(s, what="path"):
+    """Expand ~, $VAR, ${VAR} and %VAR% (all three on every OS). An unknown variable is an error, never a silent literal folder."""
+    s = str(s).strip()
+    if s == "~" or s.startswith(("~/", "~\\")):
+        s = os.path.expanduser("~") + s[1:]
+    miss = []
+
+    def sub(m):
+        name = m.group(1) or m.group(2) or m.group(3)
+        v = os.environ.get(name)
+        if v is None:
+            for k, val in os.environ.items():                       # Windows env names are case-insensitive
+                if k.lower() == name.lower():
+                    v = val
+                    break
+        if not v:
+            miss.append(name)
+            return m.group(0)
+        return v
+    for _ in range(5):                                              # values may themselves hold a variable; bounded
+        t = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%", sub, s)
+        if t == s:
+            break
+        s = t
+    if miss:
+        sys.exit("The %s %r uses environment variable(s) that are not set: %s" % (what, s, ", ".join(sorted(set(miss)))))
+    return s
+
+
+def _to_path(s, what="path"):
+    "Text -> Path on this machine, refusing a Windows-style absolute path on a machine that cannot use it."
+    if _WIN_ABS.match(s) and os.sep == "/":
+        sys.exit("%s %r is a Windows path but this machine is not Windows. Use a path that exists here (or set %s)." % (
+            what.capitalize(), s, DATA_ROOT_ENV))
+    if os.sep == "/" and "\\" in s:
+        s = s.replace("\\", "/")                                    # a relative value written with backslashes
+    return Path(s)
+
+
+def data_root_info(cfg, repo_root, environ=None):
+    """{path, source, raw, inside_repo}. source is 'env FLOWKB_DATA_ROOT', 'env DATA_ROOT', 'config' or 'default'."""
+    env = os.environ if environ is None else environ
+    raw, source = None, None
+    for name in (DATA_ROOT_ENV,) + DATA_ROOT_ENV_ALIASES:
+        if str(env.get(name, "")).strip():
+            raw, source = str(env[name]).strip(), "env " + name
+            break
+    if raw is None:
+        raw = str((cfg.get("paths") or {}).get("data_root") or "").strip()
+        source = "config"
+    if not raw:
+        raw, source = DEFAULT_DATA_ROOT, "default"
+    if raw.startswith("__") and raw.endswith("__"):
+        sys.exit("paths.data_root in flow.project.json is an unfilled placeholder (%s). Re-run setup-client with --data-root." % raw)
+    p = _to_path(_expand_text(raw, "data root"), "data root")
+    root = Path(repo_root)
+    p = Path(os.path.normpath(str(p if p.is_absolute() else root / p)))
+    return {"path": p, "source": source, "raw": raw, "inside_repo": _inside(p, root)}
+
+
+def _inside(path, root):
+    try:
+        Path(os.path.normcase(os.path.realpath(str(path)))).relative_to(Path(os.path.normcase(os.path.realpath(str(root)))))
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_data_root(cfg, repo_root, environ=None, must_exist=None):
+    """The data root as an absolute Path. An EXTERNAL root must already exist (a OneDrive / SharePoint folder that is not
+    synced or mounted must fail loudly, not be created as a stray folder tree); an in-repo root is created on demand."""
+    info = data_root_info(cfg, repo_root, environ)
+    need = (not info["inside_repo"]) if must_exist is None else must_exist
+    if need and not info["path"].is_dir():
+        sys.exit("Data root does not exist: %s (from %s). Is the OneDrive / SharePoint folder synced and mounted? "
+                 "Set %s to the right path, or fix paths.data_root in flow.project.json." % (info["path"], info["source"], DATA_ROOT_ENV))
+    return info["path"]
+
+
+def process_dir(cfg, repo_root, period=None, environ=None):
+    "<data_root>/<process>[/<period>]"
+    d = resolve_data_root(cfg, repo_root, environ) / cfg["process"]["name"]
+    return d / period if period else d
+
+
+def validation_dir(cfg, repo_root, period, create=False, environ=None):
+    "<data_root>/<process>/<period>/validation: where unmasked, row-level results go (never the repo when the root is external)."
+    d = process_dir(cfg, repo_root, period, environ) / "validation"
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def locate(path, cfg=None, repo_root=None, environ=None):
+    """(process, period, role) for a path inside <data_root>/<process>/<YYYYMM>/<role>/..., read from the folders. Any part
+    that cannot be read is None. With no cfg the path is scanned for a YYYYMM folder instead."""
+    p = Path(os.path.normpath(str(path)))
+    parts = None
+    if cfg is not None and repo_root is not None:
+        try:
+            dr = data_root_info(cfg, repo_root, environ)["path"]
+            parts = list(Path(os.path.realpath(str(p))).relative_to(os.path.realpath(str(dr))).parts)
+        except ValueError:
+            parts = None
+    if parts is None:
+        ps = list(p.parts)
+        idx = [i for i, x in enumerate(ps) if re.fullmatch(r"\d{6}", x)]
+        parts = ([None] + ps[idx[-1]:] if idx[-1] == 0 else ps[idx[-1] - 1:]) if idx else []
+    proc = parts[0] if len(parts) > 1 else None
+    period = parts[1] if len(parts) > 2 and re.fullmatch(r"\d{6}", parts[1]) else None
+    role = None
+    if period and len(parts) > 2:
+        first = parts[2].lower()
+        if first == "output" and len(parts) > 3 and parts[3].lower() == "archive":
+            role = "archive"
+        elif first in ROLE_FOLDERS:
+            role = first
+    return proc, period, role
+
+
+def infer_role(path, cfg=None, repo_root=None, environ=None):
+    "reference | input | output | archive | validation | None, from the folder the file sits in."
+    return locate(path, cfg, repo_root, environ)[2]
+
+
+def expand_spec_path(text, cfg, repo_root, period=None):
+    """Fill {data_root}, {process_dir}, {period} and {process} in a data spec path (other braces are left alone), expand
+    ~ and environment variables, and return an absolute Path. A relative path resolves against the repo root; an absolute one
+    (e.g. a OneDrive-mapped folder) is used as is."""
+    root = Path(repo_root)
+    vals = {}
+    if "{data_root}" in text:
+        vals["data_root"] = str(resolve_data_root(cfg, root))
+    if "{process_dir}" in text:
+        vals["process_dir"] = str(process_dir(cfg, root, period))
+    if "{period}" in text:
+        vals["period"] = str(period or "")
+    if "{process}" in text:
+        vals["process"] = cfg["process"]["name"]
+    text = re.sub(r"\{(data_root|process_dir|period|process)\}", lambda m: vals[m.group(1)], text)
+    p = _to_path(_expand_text(text, "data path"), "data path")
+    return Path(os.path.normpath(str(p if p.is_absolute() else root / p)))
+
+
+def portable_ref(path, cfg, repo_root, environ=None):
+    """What is recorded in Flow for a file: never a local absolute path. Inside the repo: the repo-relative path (as before).
+    Under an external data root: '<data_root>/<process>/<period>/<role>/<file>'. Anywhere else: '<external>/<file name>'."""
+    p, root = Path(path), Path(repo_root)
+    if _inside(p, root):
+        return Path(os.path.relpath(p, root)).as_posix()
+    try:
+        dr = data_root_info(cfg, root, environ)["path"]
+        return "<data_root>/" + Path(os.path.relpath(p, dr)).as_posix() if _inside(p, dr) else "<external>/" + p.name
+    except Exception:                                               # noqa: BLE001
+        return "<external>/" + p.name
+
+
 def flow_ids(cfg):
     "(process id, process name) from flow.process_id / process_name, falling back to the older project_id / project_name keys."
     f = cfg.get("flow", {})
@@ -169,23 +344,26 @@ def sha256_file(p):
 
 
 def load_rows(root, spec, cfg=None, period=None):
-    """Side spec -> (rows, meta). Specs: csv:<repo-relative path> | xlsx:<path>#<sheet>[!<header row>] | sql:<path to .sql>.
-    Paths are repo-relative. SQL goes through tests/verification/verify_template.py's read-only loader when it is present."""
+    """Side spec -> (rows, meta). Specs: csv:<path> | xlsx:<path>#<sheet>[!<header row>] | sql:<path to .sql>.
+    A path may be relative to the repo root (as before) or absolute (e.g. under an external data root), may start with ~ or use
+    environment variables, and may use the placeholders {data_root}, {process_dir} (= <data_root>/<process>/<period>) and {period}.
+    Flow only ever sees a portable reference (see portable_ref), never a local absolute path.
+    SQL goes through tests/verification/verify_template.py's read-only loader when it is present."""
+    cfg = cfg or {}
     kind, _, rest = spec.partition(":")
-    if Path(rest.partition("#")[0]).is_absolute():
-        sys.exit("Use repo-relative paths, not absolute: %s" % rest)
+    if kind in ("csv", "xlsx"):
+        path_s, _, tail = rest.partition("#")
+        path = expand_spec_path(path_s, cfg, root, period)
+        ref = portable_ref(path, cfg, root)
     if kind == "csv":
-        path = root / rest
         with open(path, newline="", encoding="utf-8-sig") as f:
             rd = csv.reader(f)
             head = [norm(h) for h in next(rd)]
             rows = [dict(zip(head, r)) for r in rd]
-        return rows, {"ref": rest, "hash": sha256_file(path)}
+        return rows, {"ref": ref, "hash": sha256_file(path)}
     if kind == "xlsx":
         import openpyxl
-        path_s, _, tail = rest.partition("#")
         sheet, _, hdr = tail.partition("!")
-        path = root / path_s
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         ws = wb[sheet] if sheet else wb.worksheets[0]
         it = ws.iter_rows(values_only=True)
@@ -194,10 +372,10 @@ def load_rows(root, spec, cfg=None, period=None):
         head = [norm(h) if h is not None else "" for h in next(it)]
         rows = [dict(zip(head, r)) for r in it if any(v is not None for v in r)]
         wb.close()
-        return rows, {"ref": path_s, "sheet": ws.title, "hash": sha256_file(path)}
+        return rows, {"ref": ref, "sheet": ws.title, "hash": sha256_file(path)}
     if kind == "sql":
         import importlib.util
-        vt = root / "tests" / "verification" / "verify_template.py"
+        vt = Path(root) / "tests" / "verification" / "verify_template.py"
         if not vt.is_file():
             sys.exit("sql: specs need tests/verification/verify_template.py (read-only SQL loader).")
         spec_ = importlib.util.spec_from_file_location("verify_template", vt)
@@ -270,10 +448,8 @@ def _mask(v, c):
 
 
 def write_outputs(res, cfg, root, period, node_id, script, message="", left_meta=None, right_meta=None):
-    """Write <check>__<period>__runNN.{csv,flow.json,md} to the period's validation/ folder and return (payload, stem)."""
-    proc = cfg["process"]["name"]
-    vdir = root / cfg["paths"]["data_root"] / proc / period / "validation"
-    vdir.mkdir(parents=True, exist_ok=True)
+    """Write <check>__<period>__runNN.{csv,flow.json,md} to the period's validation/ folder (under the data root) and return (payload, stem)."""
+    vdir = validation_dir(cfg, root, period, create=True)
     run_no = 1 + len(list(vdir.glob("%s__%s__run*.csv" % (res.name, period))))
     stem = "%s__%s__run%02d" % (res.name, period, run_no)
     with open(vdir / (stem + ".csv"), "w", newline="", encoding="utf8") as f:      # full and UNMASKED, local only

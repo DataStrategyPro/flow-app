@@ -8,7 +8,7 @@ Every entry in CHECKS is one Flow check node:
     {"slug": "debits_equal_credits",                 # file stem for the results; unique per entry
      "check": "debits_equal_credits",                # a function in check_accounting.REGISTRY, or "mapping_coverage"
      "node_id": 123,                                 # the Flow check node this run is recorded on (0 = not created yet)
-     "data": "csv:{process_dir}/input/gl_lines.csv", # first data set; {period}, {process_dir} are filled in
+     "data": "csv:{process_dir}/input/gl_lines.csv", # first data set; {period}, {process_dir}, {data_root} are filled in
      "data2": "...",                                 # second data set for two-input checks (see INPUTS)
      "params": {"debit_col": "debit", ...}}          # the function's keyword arguments (column names are lowercase snake_case)
 
@@ -16,7 +16,11 @@ Run:  python src/<slug>/check_<slug>.py --period 202610            (all checks)
       python src/<slug>/check_<slug>.py --only debits_equal_credits --message "added entity to the grouping"
       python src/<slug>/check_<slug>.py --list                      (show the available checks and their parameters)
 
-Each check writes, in `<data_root>/<process>/<period>/validation/` (local, gitignored, unmasked):
+Data paths may be relative to the repo root, absolute, or use the placeholders {data_root}, {process_dir} and {period}. The data
+root is read from the env var FLOWKB_DATA_ROOT (or DATA_ROOT), else `paths.data_root` in flow.project.json, else "Automated
+Processes" (see check_common.resolve_data_root). Only a portable reference (never a local absolute path) goes to Flow.
+
+Each check writes, in `<data_root>/<process>/<period>/validation/` (outside the repo when the data root is external; unmasked):
     <slug>__<period>__runNN.csv        every compared item
     <slug>__<period>__runNN.flow.json  the capped, masked payload for the `record_run` tool
     <slug>__<period>__runNN.md         a short human summary
@@ -40,7 +44,7 @@ for cand in [HERE.parent] + list(HERE.parents):
 
 import check_accounting as acc          # noqa: E402
 import check_mapping_coverage as mc     # noqa: E402
-from check_common import load_cfg, load_rows, write_outputs   # noqa: E402
+from check_common import load_cfg, load_rows, validation_dir, write_outputs   # noqa: E402
 
 # Which positional data sets each function takes (data -> first, data2 -> second).
 INPUTS = {
@@ -74,7 +78,6 @@ def run_one(entry, cfg, root, period, message, script):
     func = FUNCS.get(entry["check"])
     if not func:
         sys.exit("Unknown check %r. Run with --list." % entry["check"])
-    ctx = {"period": period, "process_dir": "%s/%s/%s" % (cfg["paths"]["data_root"], cfg["process"]["name"], period)}
     params = dict(entry.get("params", {}))
     tol = params.pop("tolerance", cfg.get("verification", {}).get("tolerance"))
     if tol is not None:
@@ -85,13 +88,12 @@ def run_one(entry, cfg, root, period, message, script):
         spec = entry.get(key)
         if not spec:
             sys.exit("%s needs %r" % (entry["slug"], key))
-        rows, meta = load_rows(root, spec.format(**ctx), cfg, period)
+        rows, meta = load_rows(root, spec, cfg, period)                 # {data_root}, {process_dir}, {period} are filled in there
         params[name] = rows
         metas.append(meta)
     hist_path = None
     if params.pop("history", False) and entry["check"] == "mapping_coverage":
-        vdir = root / cfg["paths"]["data_root"] / cfg["process"]["name"] / period / "validation"
-        vdir.mkdir(parents=True, exist_ok=True)
+        vdir = validation_dir(cfg, root, period, create=True)
         hist_path = vdir.parent.parent / ("%s__keys.json" % entry["slug"])   # one file per check, kept across periods, in the process folder (local)
         params["history"] = mc.load_history(hist_path)
         params["period"] = period

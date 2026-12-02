@@ -5,8 +5,15 @@
   Copies .github (agent, instructions, skills), .vscode/mcp.json, .mcp.json, the .gitignore block, the folder scaffold,
   tools and templates; writes flow.project.json; verifies the Flow MCP connection and the Flow process. The token is never printed.
   The token must be in env var FLOWKB_MCP_TOKEN (never a parameter).
+  -DataRoot: where client data lives. Default "Automated Processes" inside the repo (gitignored). Or an external folder such as a
+  OneDrive-mapped SharePoint root, e.g. -DataRoot "%OneDrive%\Site\Automated Processes" (~, $VAR, ${VAR} and %VAR% are expanded;
+  the text you give is what is saved in flow.project.json, so prefer a variable, or set FLOWKB_DATA_ROOT per machine).
+  Layout under it: <DataRoot>\<process>\<YYYYMM>\{reference,input,output,output\archive,validation}. Without -DataRoot a terminal
+  is asked; -NonInteractive (alias -Yes), or no terminal, takes the default. FLOWKB_DATA_ROOT (or DATA_ROOT) overrides it at run time.
 .EXAMPLE
   .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims"
+.EXAMPLE
+  .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims" -DataRoot "C:\Users\me\OneDrive - Org\Site\Automated Processes" -NonInteractive
 #>
 [CmdletBinding()]
 param(
@@ -21,6 +28,8 @@ param(
   [switch]$Force,
   [switch]$RemoveOldPrompts,
   [switch]$SkipVerify,
+  [string]$DataRoot = '',
+  [Alias('Yes')][switch]$NonInteractive,
   [Alias('ListProjects')][switch]$ListProcesses
 )
 $ErrorActionPreference = 'Stop'
@@ -108,6 +117,73 @@ if ($Repo -eq $Kit -or $Repo.StartsWith($Tpl)) { Fail 'Target repo must not be t
 if (-not (Test-Path -LiteralPath (Join-Path $Repo '.git'))) { Warn "$Repo is not a git repo (the .gitignore protection only works inside one)." }
 Write-Host "Setting up $Repo"
 
+# ---- data root: inside the repo (default, "Automated Processes") or an external folder (e.g. OneDrive-mapped SharePoint) ----
+$DefaultRoot = 'Automated Processes'
+$OnWindows = ($PSVersionTable.PSEdition -ne 'Core') -or ($IsWindows -eq $true)
+$StrCmp = if ($OnWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+function Expand-Root([string]$s) {   # ~, ${VAR}, $VAR and %VAR% -> value. An unset variable is an error, never a literal folder name.
+  if ($s -eq '~' -or $s.StartsWith('~/') -or $s.StartsWith('~\')) { $s = [Environment]::GetFolderPath('UserProfile') + $s.Substring(1) }
+  for ($i = 0; $i -lt 10; $i++) {
+    $m = [regex]::Match($s, '\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%')
+    if (-not $m.Success) { break }
+    $name = $m.Groups[1].Value + $m.Groups[2].Value + $m.Groups[3].Value
+    $val = [Environment]::GetEnvironmentVariable($name)
+    if (-not $val) { Fail "-DataRoot uses environment variable '$name', which is not set in this session" }
+    $s = $s.Substring(0, $m.Index) + $val + $s.Substring($m.Index + $m.Length)
+  }
+  return $s
+}
+function Test-Under([string]$path, [string]$dir) {
+  $d = $dir.TrimEnd('\', '/'); $pp = $path.TrimEnd('\', '/')
+  return ($pp.Equals($d, $StrCmp) -or $pp.StartsWith($d + [System.IO.Path]::DirectorySeparatorChar, $StrCmp) -or $pp.StartsWith($d + '/', $StrCmp))
+}
+$fp = Join-Path $Repo 'flow.project.json'
+$existingRoot = ''
+if ((Test-Path -LiteralPath $fp) -and -not $Force) {
+  try { $existingRoot = [string]((ReadText $fp | ConvertFrom-Json).paths.data_root) } catch { $existingRoot = '' }
+}
+if ($existingRoot) {
+  $DataRootRaw = $existingRoot
+  if ($DataRoot -and $DataRoot -ne $existingRoot) { Warn 'flow.project.json already sets paths.data_root, so -DataRoot was NOT applied. Re-run with -Force to change it.' }
+} elseif ($DataRoot) { $DataRootRaw = $DataRoot }
+elseif (-not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+  Write-Host "Where should client data live (reference, input, output, validation folders)?"
+  Write-Host "  Enter = '$DefaultRoot' inside this repo (gitignored), or a folder such as your OneDrive-mapped SharePoint root."
+  $ans = Read-Host "Data root [$DefaultRoot]"
+  $DataRootRaw = if ($ans) { $ans } else { $DefaultRoot }
+} else { $DataRootRaw = $DefaultRoot }
+$DataRootRaw = $DataRootRaw.Trim()
+if (-not $DataRootRaw) { $DataRootRaw = $DefaultRoot }
+if ($DataRootRaw -match '^__.*__$') { Fail "-DataRoot '$DataRootRaw' is an unfilled placeholder" }
+$drExp = Expand-Root $DataRootRaw
+if (-not $OnWindows -and $drExp -match '^([A-Za-z]:[\\/]|\\\\)') { Fail "Data root '$drExp' is a Windows path but this machine is not Windows. Use a path valid here." }
+if (-not $OnWindows) { $drExp = $drExp.Replace('\', '/') }
+$drFull = if ([System.IO.Path]::IsPathRooted($drExp)) { [System.IO.Path]::GetFullPath($drExp) } else { [System.IO.Path]::GetFullPath((Join-Path $Repo $drExp)) }
+$drFull = $drFull.TrimEnd('\', '/')
+if ($drFull.Equals($Repo.TrimEnd('\', '/'), $StrCmp)) { Fail 'The data root must not be the repo root itself.' }
+$DrInside = Test-Under $drFull $Repo
+if (-not (Test-Path -LiteralPath $drFull)) {
+  if ($DrInside) { New-Item -ItemType Directory -Path $drFull -Force | Out-Null }
+  elseif (Test-Path -LiteralPath (Split-Path -Parent $drFull)) { New-Item -ItemType Directory -Path $drFull | Out-Null; Info "created data root folder: $drFull" }
+  else { Fail "Data root '$drFull' does not exist and neither does its parent. Is the OneDrive / SharePoint folder synced? Create it first, or fix -DataRoot." }
+}
+$DrPhys = (Resolve-Path -LiteralPath $drFull).Path.TrimEnd('\', '/')
+if ($DrInside) {
+  $DrRel = $DrPhys.Substring($Repo.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')
+  if ([System.IO.Path]::IsPathRooted($DataRootRaw) -or $DataRootRaw.StartsWith('~')) { Warn "The data root '$DataRootRaw' is an absolute path INSIDE the repo. Prefer a relative path ('$DrRel') so the repo stays portable." }
+  $DrShow = $DrRel
+} else { $DrRel = ''; $DrShow = $DrPhys }
+if ($env:FLOWKB_DATA_ROOT -or $env:DATA_ROOT) { Warn 'FLOWKB_DATA_ROOT / DATA_ROOT is set in this session: scripts will use it instead of paths.data_root (precedence: env > config > default).' }
+function Get-GitignoreBlock {   # the managed block, with the data-root rules for where the data really is
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($l in ((ReadText (Join-Path $Tpl 'gitignore.block')).TrimEnd() -split "`r?`n")) {
+    if ($l -match '^(!?)Automated Processes/(.*)$') { if ($DrInside) { $out.Add($Matches[1] + $DrRel + '/' + $Matches[2]) } }
+    elseif ($l -like '# Everything under the data root*') { if ($DrInside) { $out.Add($l) } else { $out.Add('# The client data root is OUTSIDE this repo (flow.project.json paths.data_root), so nothing under it can be committed from here.') } }
+    else { $out.Add($l) }
+  }
+  return (($out -join "`n") + "`n")
+}
+
 $script:copied = 0; $script:skipped = 0
 function Put($rel, $dstRel) {
   $src = Join-Path $Tpl $rel; $dst = Join-Path $Repo $dstRel
@@ -159,17 +235,17 @@ foreach ($f in @('.mcp.json', '.vscode/mcp.json', 'docs/github-coding-agent-mcp.
 # history files are never overwritten
 $wl = Join-Path $Repo 'docs/WORKING_LOG.md'
 if (-not (Test-Path -LiteralPath $wl)) { New-Item -ItemType Directory -Path (Split-Path -Parent $wl) -Force | Out-Null; Copy-Item (Join-Path $Tpl 'docs/WORKING_LOG.md') $wl }
-$ap = Join-Path $Repo 'Automated Processes'
-New-Item -ItemType Directory -Path $ap -Force | Out-Null
-if (-not (Test-Path -LiteralPath (Join-Path $ap 'README.md'))) { Copy-Item (Join-Path $Tpl 'Automated Processes/README.md') (Join-Path $ap 'README.md') }
 $exSrc = Join-Path $Tpl 'Automated Processes/_EXAMPLE Process'
-$exDst = Join-Path $ap '_EXAMPLE Process'
-if (-not (Test-Path -LiteralPath $exDst)) { Copy-Item -LiteralPath $exSrc -Destination $exDst -Recurse }
+if (-not (Test-Path -LiteralPath (Join-Path $DrPhys 'README.md'))) { Copy-Item (Join-Path $Tpl 'Automated Processes/README.md') (Join-Path $DrPhys 'README.md') }
+if ($DrInside) {   # the example period is only copied for an in-repo data root (it is documentation, not data)
+  $exDst = Join-Path $DrPhys '_EXAMPLE Process'
+  if (-not (Test-Path -LiteralPath $exDst)) { Copy-Item -LiteralPath $exSrc -Destination $exDst -Recurse }
+}
 
-# scaffold: process / period / four folders (+ archive) with README stubs
+# scaffold: <data root>/<process>/<period>/ + five folders with README stubs
 $ex = Join-Path $exSrc '202601'
-$pdirRel = "Automated Processes/$Process/$Period"
-$pdir = Join-Path $Repo $pdirRel
+$pdirRel = "$DrShow/$Process/$Period"
+$pdir = Join-Path (Join-Path $DrPhys $Process) $Period
 foreach ($d in @('reference', 'validation', 'input', 'output', 'output/archive')) {
   $dd = Join-Path $pdir $d; New-Item -ItemType Directory -Path $dd -Force | Out-Null
   $rd = Join-Path $dd 'README.md'
@@ -184,7 +260,7 @@ foreach ($d in @("src/$Slug", "sql/$Slug/mappings", "tests/verification/$Slug"))
 # .gitignore managed block
 $begin = '# >>> flow-agent-kit'; $end = '# <<< flow-agent-kit'
 $gi = Join-Path $Repo '.gitignore'
-$block = (ReadText (Join-Path $Tpl 'gitignore.block')).TrimEnd() + "`n"
+$block = Get-GitignoreBlock
 if (-not (Test-Path -LiteralPath $gi)) { WriteText $gi '' }
 $cur = ReadText $gi
 if ($cur.Contains($begin)) {
@@ -200,13 +276,12 @@ if ($cur.Contains($begin)) {
 }
 
 # flow.project.json
-$fp = Join-Path $Repo 'flow.project.json'
 if ((Test-Path -LiteralPath $fp) -and -not $Force) {
   Warn "exists, kept: flow.project.json (use -Force to regenerate). Check it matches: Flow process $ProcessId, process `"$Process`"."
 } else {
   $t = ReadText (Join-Path $Tpl 'flow.project.json')
-  function J($s) { ($s | ConvertTo-Json -Compress).Trim('"') }   # JSON-escape a string value
-  $t = $t.Replace('"__PROCESS_ID__"', [string]$ProcessId).Replace('__FLOW_MCP_URL__', $FlowUrl).Replace('__FLOW_PROCESS_NAME__', (J $ProcessName)).Replace('__PROCESS_NAME__', (J $Process)).Replace('__PROCESS_SLUG__', $Slug).Replace('__PERIOD__', $Period)
+  function J($s) { $j = ConvertTo-Json -InputObject ([string]$s) -Compress; $j.Substring(1, $j.Length - 2) }   # JSON-escape a string value (keeps a trailing escaped quote)
+  $t = $t.Replace('"__PROCESS_ID__"', [string]$ProcessId).Replace('__FLOW_MCP_URL__', $FlowUrl).Replace('__FLOW_PROCESS_NAME__', (J $ProcessName)).Replace('__PROCESS_NAME__', (J $Process)).Replace('__PROCESS_SLUG__', $Slug).Replace('__PERIOD__', $Period).Replace('__DATA_ROOT__', (J $DataRootRaw))
   WriteText $fp $t; $script:copied++
 }
 
@@ -214,13 +289,25 @@ if ((Test-Path -LiteralPath $fp) -and -not $Force) {
 foreach ($f in @('flow.project.json', '.mcp.json', '.vscode/mcp.json')) {
   try { $null = (ReadText (Join-Path $Repo $f)) | ConvertFrom-Json } catch { Fail "$f is not valid JSON" }
 }
-if ((Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+if (-not $DrInside) { Info 'data root is outside the repo: client data, unmasked validation results and profiles never land in a tracked folder' }
+elseif ((Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
   Push-Location $Repo
   git check-ignore -q "$pdirRel/reference/test.xlsx"; $a = $LASTEXITCODE
   git check-ignore -q "$pdirRel/input/test.csv"; $b = $LASTEXITCODE
   Pop-Location
   if ($a -eq 0 -and $b -eq 0) { Info "gitignore check OK: client data files under '$pdirRel' are ignored" }
   else { Warn "gitignore check FAILED: data files under '$pdirRel' would not be ignored. Fix .gitignore before adding data." }
+}
+$pyCmd = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } elseif (Get-Command py -ErrorAction SilentlyContinue) { 'py' } else { $null }
+if ($pyCmd) {   # the runtime resolver must agree with what was just scaffolded (unless an env var overrides it on purpose)
+  Push-Location $Repo
+  try {
+    $res = (& $pyCmd -B -c 'import os,sys; sys.path.insert(0,"tools/checks"); import check_common as cc; c,r=cc.load_cfg("flow.project.json"); i=cc.data_root_info(c,r); print(os.path.realpath(str(i["path"])))' 2>$null | Out-String).Trim()
+  } catch { $res = '' }
+  Pop-Location
+  if (-not $res) { Warn 'could not run the data-root resolver (tools/checks/check_common.py); check paths.data_root in flow.project.json.' }
+  elseif (($res -ne $DrPhys) -and -not ($env:FLOWKB_DATA_ROOT -or $env:DATA_ROOT)) { Warn "the runtime resolver reads the data root as '$res', not '$DrPhys'. Check paths.data_root." }
+  else { Info "data root OK: $DrPhys" }
 }
 if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command py -ErrorAction SilentlyContinue)) { Warn 'Python not found: install Python 3.10+ for the profiler and verification scripts (pip install -r tools/requirements.txt).' }
 if (-not $env:FLOWKB_MCP_TOKEN) { Warn 'FLOWKB_MCP_TOKEN is not set in this session. VS Code must be started from an environment that has it (user env var, then restart VS Code).' }
@@ -229,8 +316,9 @@ Write-Host ""
 Write-Host "Done: $($script:copied) file(s) written, $($script:skipped) kept. Nothing was committed."
 Write-Host "  Flow:     $FlowUrl  | Flow process $ProcessId `"$ProcessName`""
 Write-Host "  Process:  `"$Process`" (slug $Slug), period $Period"
+Write-Host "  Data:     $DrShow  (paths.data_root = `"$DataRootRaw`"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)"
 Write-Host "Next:"
-Write-Host "  1. Put the original workbook and any notes in:  $pdirRel/reference/"
+Write-Host "  1. Put the original workbook and any notes in:  $pdirRel/reference/   (input files in input/; the folder a file sits in sets its role)"
 Write-Host "  2. (once) pip install -r tools/requirements.txt"
 Write-Host "  3. Open the repo in VS Code (restarted after setting FLOWKB_MCP_TOKEN), start the flowKb MCP server"
 Write-Host "     (Chat > Customizations > MCP Servers), choose agent 'excel-decomposer' and run /decompose-workbook (an agent skill; type / in chat)."
