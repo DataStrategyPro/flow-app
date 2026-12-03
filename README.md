@@ -112,8 +112,33 @@ Requires Python 3.10+.
 ./start-local.sh
 ```
 
+Or on another port:
+
+```bash
+./start-local.sh --port 8080
+```
+
+(`-p 8080` and `--port=8080` also work. If you don't pass a port, it uses `FLOWKB_PORT` when that is set, otherwise 5001.)
+
 Or by hand: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, then `python main.py`.
-Open **http://127.0.0.1:5001**. To use another port, set `FLOWKB_PORT=8080`. Setting `FLOWKB_HOST=0.0.0.0` (or any non-loopback address) makes it refuse to start, by design.
+Open **http://127.0.0.1:5001** (or the port you chose). Setting `FLOWKB_HOST=0.0.0.0` (or any non-loopback address) makes it refuse to start, by design.
+
+**Stop the app.** In the terminal where it is running, press Ctrl+C. If that terminal is gone, stop whatever is listening on the port (5001 by default):
+
+```bash
+kill $(lsof -ti tcp:5001)
+```
+
+Use the same port you started with, for example `tcp:8080`. If `lsof` is not installed, `fuser -k 5001/tcp` also stops whatever is listening on that port.
+
+On Windows, run `.\stop-local.ps1` from this folder. It looks for whatever is listening on port 5001 (or `FLOWKB_PORT` / `-Port`) and only stops a Python `main.py` process that belongs to this Flow app folder. It prints the PID, name and command line first, and refuses anything else. The default is a graceful request (the closest Windows has to SIGTERM; a windowless console process may ignore it). `-Force` is a hard kill, the SIGKILL equivalent.
+
+```powershell
+.\stop-local.ps1
+.\stop-local.ps1 -Port 8080
+.\stop-local.ps1 -Force
+.\stop-local.ps1 -WhatIf
+```
 
 To try the cross-process views with made-up data, load the generic sample into a fresh database:
 
@@ -371,6 +396,7 @@ Tools (80; the `*_process*` names are aliases of the `*_project*` ones and take 
 | `tests/test_maturity.py` | schema-6 migration, backfill, API, MCP and kit-allowlist tests (`python tests/test_maturity.py`) |
 | `requirements.txt` | `python-fasthtml`, `mcp` |
 | `sample_data.py` | generic, made-up multi-process sample data for a fresh database |
-| `start-local.sh` | creates the venv, installs requirements and starts the app |
+| `start-local.sh` | creates the venv, installs requirements and starts the app (`--port` / `-p` to choose the port, default 5001 or `FLOWKB_PORT`) |
+| `stop-local.ps1` | Windows: stops the Flow KB `python main.py` process listening on port 5001 (or `FLOWKB_PORT` / `-Port`), with an optional `-Force` hard kill |
 | `.gitignore` | excludes `data/`, env files, databases and the venv |
 | `data/` | created at runtime: `flowkb.db`, pre-upgrade backups and `mcp-token` (never commit it) |
