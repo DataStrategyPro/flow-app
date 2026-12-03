@@ -1,6 +1,6 @@
 # Working log
 
-Append-only. One entry per working session or significant step. No data values, no credentials, no personal data.
+Append-only. One entry per working session or significant step. No data values, no credentials, no sensitive personal data. Record staff owners and work emails in Flow, not in this log.
 
 ## Entry template
 ```

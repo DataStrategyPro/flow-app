@@ -564,7 +564,10 @@ INSTRUCTIONS = (
     "from the reference workbook are red, and only move one forward once it really has. "
     "Script names follow process_ / check_ / report_ / verify_ and are recorded as code links on the matching node. "
     "Start with get_schema and list_processes. Your changes are logged as 'proposed' in the review queue until a person "
-    "approves them. Never send credentials.")
+    "approves them. When documenting ownership, owners, approvers, contacts or validators, record staff and role-holder "
+    "names and work email addresses in the existing owner, contact, email, recipient or address fields, or in notes if "
+    "those fields are absent. Do not store home addresses, personal phone numbers, government or employee IDs, health or "
+    "salary data. Never send credentials.")
 
 
 # ----------------------------------------------------------------------------------------------- ASGI wiring
