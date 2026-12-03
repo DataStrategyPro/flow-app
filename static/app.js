@@ -16,6 +16,8 @@ const S = {
   links: new Map(),          // node id -> [links] (code, input / reference / validation / output files, docs)
   runSel: {},                // check / verification node id -> selected run id in the side panel
   phaseView: 'all', showRetired: false,
+  sysNodes: new Map(),       // 'sys:<id>' -> source-system node drawn left of the inputs it feeds (derived from inputs' systems; not stored)
+  showSys: localStorage.getItem('flowkb.showSystems') !== '0', allLabels: localStorage.getItem('flowkb.allLabels') === '1',
   hl: null,                  // Set of node ids highlighted from the sources view
   pane: { open: false, scope: 'project', sort: 'priority', dir: -1, filter: 'all', stage: 'all', q: '', data: null, sel: null },
 };
@@ -51,7 +53,7 @@ const T = t => {
   const name = String(t == null ? 'unknown' : t).replace(/_/g, ' ');
   return { label: name, short: name, color: '#6b7280', fields: [], summary: [], shape: 'box', help: '', title_label: 'Title', title_placeholder: 'Title', unknown: true };
 };
-const APP_JS_VERSION = '3.4.2';   // must equal APP_VERSION in flowkb_core.py (tests/test_assets.py checks)
+const APP_JS_VERSION = '3.4.3';   // must equal APP_VERSION in flowkb_core.py (tests/test_assets.py checks)
 
 /* ---------------- API & save status ---------------- */
 function setStatus() {
@@ -105,7 +107,7 @@ window.addEventListener('visibilitychange', () => { if (document.visibilityState
 
 /* ---------------- Projects ---------------- */
 async function refreshSystems() {
-  try { const r = await api('GET', '/api/systems'); S.systems = r.systems; S.feeds = r.feeds; } catch (e) { fail(e); }
+  try { const r = await api('GET', '/api/systems'); S.systems = r.systems; S.feeds = r.feeds; if (S.project) { buildSysNodes(); renderEdges(); } } catch (e) { fail(e); }
 }
 const sysByName = n => S.systems.find(x => x.name.toLowerCase() === String(n).toLowerCase());
 function sysChip(x, extra) {
@@ -154,7 +156,10 @@ function zoomAt(factor, cx, cy) {
 }
 function bounds() {
   let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-  for (const n of S.nodes.values()) { if (!isVisible(n)) continue; const b = box(n.id); x1 = Math.min(x1, b.x); y1 = Math.min(y1, b.y); x2 = Math.max(x2, b.x + b.w); y2 = Math.max(y2, b.y + b.h); }
+  placeSysNodes();
+  const add = id => { const b = box(id); x1 = Math.min(x1, b.x); y1 = Math.min(y1, b.y); x2 = Math.max(x2, b.x + b.w); y2 = Math.max(y2, b.y + b.h); };
+  for (const n of S.nodes.values()) if (isVisible(n)) add(n.id);
+  for (const sn of S.sysNodes.values()) if (sn.visible) add(sn.id);
   return isFinite(x1) ? { x1, y1, x2, y2 } : null;
 }
 function fitView() {
@@ -277,7 +282,7 @@ function refreshNode(id, rebuildFields) {
   const expanded = S.expanded.has(id);
   el.classList.toggle('expanded', expanded);
   $('.expand', el).textContent = expanded ? '▾' : '▸';
-  $('.summary', el).innerHTML = expanded ? '' : summaryText(n);
+  const sumEl = $('.summary', el); sumEl.innerHTML = expanded ? '' : summaryText(n); sumEl.title = expanded ? '' : sumEl.textContent;
   const fbox = $('.fields', el);
   if (rebuildFields) {
     fbox.innerHTML = '';
@@ -302,13 +307,14 @@ function setNodeField(id, key, value, sourceEl, isCol) {
 function renderAll() {
   nodeLayer.innerHTML = ''; S.els.clear();
   for (const n of S.nodes.values()) buildNode(n);
+  buildSysNodes();
   renderPhaseStrip(); renderRetiredCard();
   renderEdges(); updateEmpty();
 }
 function updateEmpty() { $('#emptyHint').hidden = S.nodes.size > 0; }
 
 /* ---------------- Edges ---------------- */
-function box(id) { const n = S.nodes.get(id), el = S.els.get(id); return { x: n.x, y: n.y, w: el ? el.offsetWidth : 220, h: el ? el.offsetHeight : 72 }; }
+function box(id) { const n = S.nodes.get(id) || S.sysNodes.get(id), el = S.els.get(id); return { x: n.x, y: n.y, w: el ? el.offsetWidth : 220, h: el ? el.offsetHeight : 72 }; }
 function anchor(b, side) {
   return side === 'r' ? [b.x + b.w, b.y + b.h / 2] : side === 'l' ? [b.x, b.y + b.h / 2] : side === 't' ? [b.x + b.w / 2, b.y] : [b.x + b.w / 2, b.y + b.h];
 }
@@ -324,12 +330,28 @@ function geometry(a, b) {
   const dir = { r: [1, 0], l: [-1, 0], t: [0, -1], b: [0, 1] };
   const c1 = [p1[0] + dir[s1][0] * off, p1[1] + dir[s1][1] * off], c2 = [p2[0] + dir[s2][0] * off, p2[1] + dir[s2][1] * off];
   const mid = [(p1[0] + 3 * c1[0] + 3 * c2[0] + p2[0]) / 8, (p1[1] + 3 * c1[1] + 3 * c2[1] + p2[1]) / 8];
-  return { d: `M${p1[0]},${p1[1]} C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${p2[0]},${p2[1]}`, mid };
+  return { d: `M${p1[0]},${p1[1]} C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${p2[0]},${p2[1]}`, mid, vertical: s1 === 't' || s1 === 'b' };
 }
 let edgeRaf = 0;
 function requestEdges() { if (!edgeRaf) edgeRaf = requestAnimationFrame(() => { edgeRaf = 0; renderEdges(); }); }
+const LABEL_MAX = 22;
 function renderEdges() {
   edgeLayer.innerHTML = '';
+  placeSysNodes();
+  canvas.classList.toggle('all-labels', S.allLabels);
+  // an edge in a bundle (its source or target has other edges too) shows its label on hover only; one-to-one edges always show it
+  const outDeg = new Map(), inDeg = new Map();
+  for (const e of S.edges.values()) {
+    if (!S.nodes.has(e.source_id) || !S.nodes.has(e.target_id) || !isVisible(S.nodes.get(e.source_id)) || !isVisible(S.nodes.get(e.target_id))) continue;
+    outDeg.set(e.source_id, (outDeg.get(e.source_id) || 0) + 1); inDeg.set(e.target_id, (inDeg.get(e.target_id) || 0) + 1);
+  }
+  // source systems -> the inputs they supply (and system -> system feeds), drawn first so they sit under everything
+  for (const sn of S.sysNodes.values()) {
+    if (!sn.visible) continue;
+    const draw = (to, cls) => { const g = geometry(box(sn.id), box(to)), grp = svg('g', { class: 'sysfeed ' + cls }); grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': 'url(#arrowSys)' })); edgeLayer.append(grp); };
+    for (const id of sn.inputs) { const n = S.nodes.get(id); if (n && isVisible(n)) draw(id, ''); }
+    for (const t of sn.feeds) { const tn = S.sysNodes.get(t); if (tn && tn.visible) draw(t, 'chain'); }
+  }
   for (const e of S.edges.values()) {
     if (!S.nodes.has(e.source_id) || !S.nodes.has(e.target_id)) continue;
     const sn = S.nodes.get(e.source_id), tn = S.nodes.get(e.target_id);
@@ -339,10 +361,19 @@ function renderEdges() {
     const isD = tn.type === 'delivery';
     const selected = S.sel && S.sel.kind === 'edge' && S.sel.id === e.id;
     const lit = S.hl && S.hl.has(e.target_id) && S.hl.has(e.source_id);
-    const grp = svg('g', { class: 'edge' + (isV ? ' validator' : '') + (isD ? ' delivery' : '') + (lit ? ' hl' : '') + (selected ? ' selected' : ''), 'data-id': e.id });
+    // quiet = label shows on hover only: the edge is in a bundle, or the label is wider than the gap it sits in
+    const bx = box(e.source_id), by = box(e.target_id), hgap = by.x >= bx.x ? by.x - (bx.x + bx.w) : bx.x - (by.x + by.w);
+    const vertical = geometry(bx, by).vertical, est = Math.min(e.label ? e.label.length : 0, LABEL_MAX) * 6.4 + 10;
+    const quiet = (outDeg.get(e.source_id) || 0) > 1 || (inDeg.get(e.target_id) || 0) > 1 || (!vertical && est > hgap);
+    const grp = svg('g', { class: 'edge' + (isV ? ' validator' : '') + (isD ? ' delivery' : '') + (lit ? ' hl' : '') + (selected ? ' selected' : '') + (quiet ? ' quiet' : ''), 'data-id': e.id });
     grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': `url(#${selected || lit ? 'arrowSel' : isV ? 'arrowV' : 'arrow'})` }));
     const hit = svg('path', { class: 'hit', d: g.d }); grp.append(hit);
-    if (e.label) { const t = svg('text', { x: g.mid[0], y: g.mid[1] + 4, 'text-anchor': 'middle' }); t.textContent = e.label; grp.append(t); }
+    if (e.label) {
+      const t = svg('text', { x: g.mid[0], y: g.mid[1] + 4, 'text-anchor': 'middle' });
+      t.textContent = e.label.length > LABEL_MAX ? e.label.slice(0, LABEL_MAX - 1) + '…' : e.label;
+      if (e.label.length > LABEL_MAX) t.append(svg('title', {})), t.lastChild.textContent = e.label;
+      grp.append(t);
+    }
     grp.addEventListener('pointerdown', ev => { ev.stopPropagation(); select({ kind: 'edge', id: e.id }); });
     grp.addEventListener('dblclick', ev => { ev.stopPropagation(); editEdgeLabel(e.id); });
     edgeLayer.append(grp);
@@ -361,6 +392,55 @@ function renderEdges() {
     if (n.type === 'check') { if (n.compares_node_id) link(n.compares_node_id, n.id, 'compares', 'compares'); if (n.against_node_id) link(n.against_node_id, n.id, 'against', 'compares'); }
   }
 }
+/* ---------------- Source-system nodes ---------------- */
+/* One node per upstream system (SAP, TM1, ...) shared by every input supplied from it. They are derived from the inputs' recorded
+   systems (Upstream systems section of an input, or the Systems screen), never stored: inputs with no system get no node. */
+function buildSysNodes() {
+  for (const sn of S.sysNodes.values()) { const el = S.els.get(sn.id); if (el) el.remove(); S.els.delete(sn.id); }
+  S.sysNodes.clear();
+  const direct = new Map();                                      // system id -> input node ids
+  for (const n of S.nodes.values()) {
+    if (n.type !== 'input' || !n.source_id) continue;
+    const src = S.sources.get(n.source_id); if (!src) continue;
+    for (const nm of src.systems || []) { const sy = sysByName(nm); if (!sy) continue; if (!direct.has(sy.id)) direct.set(sy.id, []); direct.get(sy.id).push(n.id); }
+  }
+  const want = new Set(direct.keys());                           // plus the systems that feed them (SAP -> BigQuery -> input)
+  const walk = id => { const sy = S.systems.find(x => x.id === id); for (const f of (sy && sy.feeds_from_ids) || []) if (!want.has(f)) { want.add(f); walk(f); } };
+  for (const id of Array.from(want)) walk(id);
+  for (const id of want) {
+    const sy = S.systems.find(x => x.id === id); if (!sy) continue;
+    const sn = { id: 'sys:' + id, type: 'system', sysId: id, name: sy.name, color: sy.color || '#6b7280', kind: sy.kind_label || sy.kind || '', inputs: direct.get(id) || [], feeds: (sy.feeds_to_ids || []).map(t => 'sys:' + t), x: 0, y: 0, visible: false };
+    S.sysNodes.set(sn.id, sn);
+    const el = h('div', { class: 'node t-system', 'data-id': sn.id, style: '--sysc:' + sn.color, title: sy.name + (sy.owning_team ? ' · ' + sy.owning_team : '') + '. Double-click to edit the system.' },
+      h('div', { class: 'head' }, h('span', { text: 'Source system' }), h('span', { class: 'sk', text: sn.kind })), h('div', { class: 'title', text: sy.name }), h('div', { class: 'summary' }));
+    el.addEventListener('pointerdown', onNodePointerDown);
+    el.addEventListener('dblclick', async () => { await systemEditDialog(sy); await refreshSystems(); });
+    S.els.set(sn.id, el); nodeLayer.append(el);
+  }
+  refreshSysNodes();
+}
+function refreshSysNodes() {
+  // a system shows while any input it supplies (directly, or through a system it feeds) is visible and "Source systems" is on
+  const live = new Set();
+  const mark = sn => { if (live.has(sn.id)) return; live.add(sn.id); for (const o of S.sysNodes.values()) if (o.feeds.includes(sn.id)) mark(o); };
+  for (const sn of S.sysNodes.values()) sn.count = sn.inputs.filter(id => isVisible(S.nodes.get(id))).length;
+  if (S.showSys) for (const sn of S.sysNodes.values()) if (sn.count) mark(sn);
+  for (const sn of S.sysNodes.values()) {
+    sn.visible = live.has(sn.id);
+    const el = S.els.get(sn.id); if (!el) continue;
+    el.hidden = !sn.visible;
+    const sm = $('.summary', el); const t = sn.count ? (sn.count + (sn.count === 1 ? ' input' : ' inputs')) : 'feeds other systems'; if (sm.textContent !== t) sm.textContent = t;
+  }
+}
+function placeSysNodes() {
+  const vis = Array.from(S.sysNodes.values()).filter(sn => sn.visible); if (!vis.length) return;
+  const ins = Array.from(S.nodes.values()).filter(n => n.type === 'input' && isVisible(n));
+  const leftX = ins.length ? Math.min(...ins.map(n => n.x)) : 40;
+  const specs = vis.map(sn => { const el = S.els.get(sn.id); return { id: sn.id, w: el.offsetWidth || 170, h: el.offsetHeight || 46, inputs: sn.inputs.filter(id => isVisible(S.nodes.get(id))), feeds: sn.feeds.filter(t => S.sysNodes.get(t) && S.sysNodes.get(t).visible) }; });
+  const pos = FlowLayout.placeSystems(specs, id => { const n = S.nodes.get(id), el = S.els.get(id); return n && el ? { x: n.x, y: n.y, w: el.offsetWidth, h: el.offsetHeight } : null; }, leftX);
+  for (const sn of vis) { const p = pos[sn.id]; if (!p) continue; sn.x = Math.round(p.x); sn.y = Math.round(p.y); const el = S.els.get(sn.id); el.style.left = sn.x + 'px'; el.style.top = sn.y + 'px'; }
+}
+
 async function editEdgeLabel(id) {
   const e = S.edges.get(id); if (!e) return;
   const v = await formModal('Edge label', [{ key: 'label', label: 'Label (optional, e.g. "lookup", "validates", "variance")', value: e.label }], 'Save');
@@ -525,6 +605,7 @@ function isEditable(t) { return t.closest('input,textarea,select,button,[content
 function onNodePointerDown(e) {
   if (e.button !== 0) return;
   const el = e.currentTarget, id = el.dataset.id;
+  if (!S.nodes.has(id)) return;   // a source-system node is placed from its inputs: not selectable or draggable
   if (e.target.classList.contains('handle')) return;
   if (isEditable(e.target)) { if (!(S.sel && S.sel.id === id)) select({ kind: 'node', id }, true); return; }
   e.preventDefault(); e.stopPropagation();
@@ -543,7 +624,7 @@ function onHandlePointerDown(e) {
 }
 canvas.addEventListener('pointerdown', e => {
   if (e.button !== 0 && e.button !== 1) return;
-  if (e.target.closest('.node') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
+  if (e.target.closest('.node:not(.t-system)') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
   if (document.activeElement && document.activeElement !== canvas && document.activeElement.blur) document.activeElement.blur();
   if (S.sel) select(null);
   drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: S.view.x, vy: S.view.y };
@@ -606,37 +687,19 @@ document.addEventListener('keydown', e => {
 /* ---------------- Tidy layout ---------------- */
 async function tidy() {
   const nodes = Array.from(S.nodes.values()); if (!nodes.length) return;
-  const flow = nodes.filter(n => ['input', 'process', 'output', 'check', 'delivery'].includes(n.type));
-  const depth = new Map(flow.map(n => [n.id, n.type === 'input' ? 0 : 1]));
-  const flowEdges = Array.from(S.edges.values()).filter(e => depth.has(e.source_id) && depth.has(e.target_id));
-  for (let i = 0; i < flow.length + 1; i++) {   // longest path (bounded for cycles)
-    let changed = false;
-    for (const e of flowEdges) { const d = depth.get(e.source_id) + 1; if (d > depth.get(e.target_id) && d < flow.length + 2) { depth.set(e.target_id, d); changed = true; } }
-    if (!changed) break;
-  }
-  for (const n of flow) if (n.type === 'input') {   // pull inputs next to the step they feed
-    const ts = flowEdges.filter(e => e.source_id === n.id).map(e => depth.get(e.target_id));
-    if (ts.length) depth.set(n.id, Math.max(0, Math.min(...ts) - 1));
-  }
-  const maxD = Math.max(0, ...depth.values());
-  for (const n of flow) if (n.type === 'output' && !flowEdges.some(e => e.source_id === n.id)) depth.set(n.id, Math.max(depth.get(n.id), maxD));
-  const cols = new Map();
-  for (const n of flow) { const d = depth.get(n.id); if (!cols.has(d)) cols.set(d, []); cols.get(d).push(n); }
-  const X = 300, GAP = 60; let maxY = 0;
-  for (const [d, list] of cols) { list.sort((a, b) => a.y - b.y); let y = 40; list.forEach(n => { n.x = 40 + d * X; n.y = y; y += box(n.id).h + GAP; maxY = Math.max(maxY, y); }); }
-  const vals = nodes.filter(n => n.type === 'human_validation');
-  vals.forEach(v => { const e = Array.from(S.edges.values()).find(e => e.source_id === v.id || e.target_id === v.id); const o = e && S.nodes.get(e.source_id === v.id ? e.target_id : e.source_id); v._tx = o && o.type !== 'human_validation' ? o.x : 99999; });
-  vals.sort((a, b) => a._tx - b._tx);
-  let lastX = -Infinity;
-  vals.forEach(v => { let x = v._tx === 99999 ? lastX + 260 : v._tx; if (x < lastX + 250) x = lastX + 250; if (!isFinite(x)) x = 40; v.x = x; v.y = maxY + 80; lastX = x; delete v._tx; });
-  // verification band above the flow, each one over the node it verifies
-  let lastVX = -Infinity;
-  nodes.filter(n => n.type === 'verification').sort((a, b) => ((S.nodes.get(a.verifies_node_id) || a).x) - ((S.nodes.get(b.verifies_node_id) || b).x)).forEach(v => {
-    const tg = S.nodes.get(v.verifies_node_id); let x = tg ? tg.x : lastVX + 260; if (!isFinite(x)) x = 40; if (x < lastVX + 250) x = lastVX + 250;
-    v.x = x; v.y = -150; lastVX = x;
+  // size of every node, including ones hidden by the phase filter, so the layout is the same whichever phase is on screen
+  const size = id => { const el = S.els.get(id), was = el.hidden; if (was) el.hidden = false; const r = { w: el.offsetWidth || 220, h: el.offsetHeight || 72 }; if (was) el.hidden = true; return r; };
+  const r = canvas.getBoundingClientRect();
+  const sysAll = S.showSys ? Array.from(S.sysNodes.values()) : [];
+  const lay = FlowLayout.compute({
+    nodes: nodes.map(n => Object.assign({ id: n.id, type: n.type, x: n.x, y: n.y, partner: n.type === 'verification' ? n.verifies_node_id : null }, size(n.id))),
+    edges: Array.from(S.edges.values()).map(e => ({ s: e.source_id, t: e.target_id })),
+    systems: sysAll.map(sn => Object.assign({ id: sn.id, inputs: sn.inputs, feeds: sn.feeds }, size(sn.id))),
+    aspect: Math.min(2.2, Math.max(1.3, r.width / Math.max(300, r.height))),
   });
+  for (const n of nodes) { const p = lay.pos[n.id]; if (p) { n.x = p.x; n.y = p.y; } }
   for (const n of nodes) refreshNode(n.id);
-  renderEdges(); fitView();
+  refreshSysNodes(); renderEdges(); fitView();
   try { await api('PUT', `/api/projects/${S.project.id}/layout`, { positions: nodes.map(n => ({ id: n.id, x: n.x, y: n.y })) }); } catch (e) { fail(e); }
 }
 
@@ -910,7 +973,7 @@ function statusText(n) {
 let afterT = 0, badgeT = 0;
 function afterChange() {
   for (const n of S.nodes.values()) refreshNode(n.id);
-  renderEdges(); renderPhaseStrip(); renderRetiredCard();
+  refreshSysNodes(); renderEdges(); renderPhaseStrip(); renderRetiredCard();
   clearTimeout(afterT); afterT = setTimeout(() => { if (S.pane.open) loadPane(); }, 500);
   clearTimeout(badgeT); badgeT = setTimeout(refreshReviewBadge, 800);
 }
@@ -947,6 +1010,12 @@ function renderPhaseStrip() {
   const cb = h('input', { type: 'checkbox' }); cb.checked = S.showRetired;
   cb.addEventListener('change', () => { S.showRetired = cb.checked; afterChange(); });
   el.append(h('label', { class: 'retired-toggle', title: 'Archived verifications and replaced / eliminated inputs are hidden, not greyed out' }, cb, ` Show retired (${retired})`));
+  const sc = h('input', { type: 'checkbox' }); sc.checked = S.showSys;
+  sc.addEventListener('change', () => { S.showSys = sc.checked; localStorage.setItem('flowkb.showSystems', sc.checked ? '1' : '0'); refreshSysNodes(); renderEdges(); });
+  el.append(h('label', { class: 'retired-toggle', title: 'A node for each upstream system (SAP, TM1...) feeding the inputs' }, sc, ' Source systems'));
+  const lc = h('input', { type: 'checkbox' }); lc.checked = S.allLabels;
+  lc.addEventListener('change', () => { S.allLabels = lc.checked; localStorage.setItem('flowkb.allLabels', lc.checked ? '1' : '0'); renderEdges(); });
+  el.append(h('label', { class: 'retired-toggle', title: 'Edges in a bundle show their label when you hover them; tick to show every label' }, lc, ' All edge labels'));
 }
 async function setProjectPhase(ph) {
   try { const r = await api('PATCH', '/api/projects/' + S.project.id, { phase: ph }); Object.assign(S.project, r); toast('Process phase: ' + PH_LABEL[ph]); renderPhaseStrip(); renderPanel(); refreshReviewBadge(); } catch (e) { fail(e); }
