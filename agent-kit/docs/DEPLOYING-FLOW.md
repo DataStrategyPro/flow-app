@@ -28,7 +28,7 @@ Starting a Flow build with schema 6 over a schema 4 or 5 database is automatic a
 
 ## Making sure agents point at the right Flow
 - `flow.project.json` is the only place the URL, Flow process id and name are set. `.mcp.json` and `.vscode/mcp.json` carry the same URL; the agent checks they match.
-- `setup-client` reads the process from Flow and writes its real name into `flow.project.json` (keys `process_id` / `process_name`; older `project_id` / `project_name` keys are still read); `--process-name` is an optional cross-check that fails on mismatch. Flow is deployed for one client, so there is no client label to match.
+- `setup-client` reads the process from Flow and writes its real name into `flow.project.json` (keys `process_id` / `process_name`; older `project_id` / `project_name` keys are still read); `--process-name` is an optional cross-check that fails on mismatch. Flow is deployed for one client, so there is no client label to match. Default setup also requires `--data-root` or `FLOWKB_DATA_ROOT` and writes only that pointer file in the process repo (period folders go under the data root). Pass `--scaffold` / `-Scaffold` to also copy the agent, skills and tools into the repo.
 - On every start the agent calls `get_process(process_id)` and stops unless id and name match. Renaming the process in Flow therefore requires updating `flow.project.json` on purpose.
 - Plain `http://` is accepted only for 127.0.0.1 and localhost; any other host must be `https://`.
 - Do not keep a user-level `flowKb` MCP server (`~/.copilot/mcp-config.json`) pointing elsewhere in the same profile; the workspace file and the user file would both be active. Use a distinct server name if you must.

@@ -944,8 +944,11 @@ class KitText(unittest.TestCase):
             self.assertIn("tools/scaffold_period.py", t)
             self.assertIn("tools/audit_data_root.py", t)
             self.assertIn("reate", t)                                       # the create-data-root guard
-        self.assertIn("--create-data-root", (KIT / "setup-client.sh").read_text())
-        self.assertIn("CreateDataRoot", (KIT / "setup-client.ps1").read_text())
+        sh, ps = (KIT / "setup-client.sh").read_text(), (KIT / "setup-client.ps1").read_text()
+        self.assertIn("--create-data-root", sh)
+        self.assertIn("CreateDataRoot", ps)
+        self.assertIn("--scaffold", sh)
+        self.assertIn("Scaffold", ps)
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
@@ -963,6 +966,10 @@ class SetupSh(unittest.TestCase):
     def cfg(self):
         return json.loads((self.repo / "flow.project.json").read_text())
 
+    def _repo_files(self):
+        return sorted(f.relative_to(self.repo).as_posix() for f in self.repo.rglob("*")
+                      if f.is_file() and ".git" not in f.parts and "__pycache__" not in f.parts)
+
     def test_absolute_external_root_non_interactive(self):
         p0 = _setup_sh(self.repo, "--data-root", str(self.ext), "--yes")           # root missing, no --create-data-root: warns and stops
         self.assertNotEqual(p0.returncode, 0)
@@ -975,25 +982,28 @@ class SetupSh(unittest.TestCase):
         for d in ("reference", "input", "output", "output/archive", "validation"):
             self.assertTrue((self.ext / "Month End Claims" / "202611" / d / "README.md").is_file(), d)
         self.assertFalse((self.repo / "Automated Processes").exists(), "an external root must leave no data folder in the repo")
-        gi = (self.repo / ".gitignore").read_text()
-        self.assertNotIn("Automated Processes", gi)
-        self.assertNotIn("OneDrive", gi)
-        self.assertIn("*.xlsx", gi)                                        # the rest of the block is unchanged
+        self.assertEqual(self._repo_files(), ["flow.project.json"], "default setup must write only the pointer file")
+        self.assertFalse((self.repo / ".github").exists())
+        self.assertFalse((self.repo / "tools").exists())
+        self.assertFalse((self.repo / "src").exists())
+        self.assertFalse((self.repo / ".gitignore").exists())
         self.assertIn("data root OK", p.stdout)
-        tracked = "".join(f.read_text(errors="ignore") for f in self.repo.rglob("*") if f.is_file() and ".git" not in f.parts and "__pycache__" not in f.parts and f.name != "flow.project.json")
-        self.assertNotIn("Client Site", tracked, "the data path must only be written to flow.project.json")
-        self.assertNotIn(str(self.tmp), tracked)
-        # the kit's own resolver agrees, and the scaffold skill / scripts are installed
-        r = run([sys.executable, "-c", "import sys; sys.path.insert(0,'tools/checks'); import check_common as c; cfg,root=c.load_cfg('flow.project.json'); print(c.resolve_data_root(cfg,root))"], self.repo)
+        self.assertIn("only the pointer file", p.stdout)
+        # the kit's own resolver agrees when run from the process repo (tools stay in the kit)
+        checks = str(TPL / "tools" / "checks")
+        r = run([sys.executable, "-c",
+                 "import os,sys; sys.path.insert(0, os.environ['FLOWKB_KIT_CHECKS']); import check_common as c; "
+                 "cfg,root=c.load_cfg('flow.project.json'); print(c.resolve_data_root(cfg,root))"],
+                self.repo, env={"FLOWKB_KIT_CHECKS": checks})
         self.assertEqual(r.stdout.strip(), str(self.ext), r.stderr)
-        # the installed scaffold tool makes the next period (stubs built in) and the audit is clean
-        sc = run([sys.executable, "tools/scaffold_period.py", "--period", "202612"], self.repo)
+        # the kit's scaffold tool, run from the process repo, makes the next period and the audit is clean
+        sc = run([sys.executable, str(TPL / "tools" / "scaffold_period.py"), "--period", "202612"], self.repo)
         self.assertEqual(sc.returncode, 0, sc.stdout + sc.stderr)
         self.assertTrue((self.ext / "Month End Claims" / "202612" / "input" / "README.md").is_file())
-        au = run([sys.executable, "tools/audit_data_root.py"], self.repo)
+        self.assertEqual(self._repo_files(), ["flow.project.json"])
+        au = run([sys.executable, str(TPL / "tools" / "audit_data_root.py")], self.repo)
         self.assertEqual(au.returncode, 0, au.stdout + au.stderr)
-        for d in ("202612",):
-            shutil.rmtree(self.ext / "Month End Claims" / d)
+        shutil.rmtree(self.ext / "Month End Claims" / "202612")
         # re-run is idempotent, and without --data-root the saved value is kept (no stray in-repo folder)
         before = tree(self.repo)
         p2 = _setup_sh(self.repo)
@@ -1003,19 +1013,46 @@ class SetupSh(unittest.TestCase):
         p3 = _setup_sh(self.repo, "--data-root", str(self.tmp / "elsewhere"))
         self.assertIn("was NOT applied", p3.stdout + p3.stderr)
 
-    def test_default_is_in_repo_and_never_prompts_without_a_terminal(self):
+    def test_env_var_is_enough_without_data_root_flag(self):
+        self.ext.mkdir()
+        p = _setup_sh(self.repo, "--yes", env={"FLOWKB_DATA_ROOT": str(self.ext)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.cfg()["paths"]["data_root"], str(self.ext))
+        self.assertEqual(self._repo_files(), ["flow.project.json"])
+        self.assertTrue((self.ext / "Month End Claims" / "202611" / "input").is_dir())
+
+    def test_default_requires_a_data_root(self):
         p = _setup_sh(self.repo)                                           # stdin is /dev/null: must not hang or ask
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("A data root is required", p.stderr + p.stdout)
+        # the repo folder may have been created + git init before the data-root check; no pointer, no kit folders
+        if self.repo.exists():
+            self.assertFalse((self.repo / "flow.project.json").exists())
+            self.assertFalse((self.repo / "Automated Processes").exists())
+            self.assertFalse((self.repo / ".github").exists())
+
+    def test_scaffold_default_is_in_repo_and_never_prompts_without_a_terminal(self):
+        p = _setup_sh(self.repo, "--scaffold")                             # stdin is /dev/null: must not hang or ask
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.cfg()["paths"]["data_root"], "Automated Processes")
         self.assertTrue((self.repo / "Automated Processes" / "Month End Claims" / "202611" / "reference" / "README.md").is_file())
         self.assertTrue((self.repo / "Automated Processes" / "_EXAMPLE Process" / "202601" / "input" / "README.md").is_file())
+        self.assertTrue((self.repo / "tools" / "scaffold_period.py").is_file())
+        self.assertTrue((self.repo / ".github" / "agents" / "excel-decomposer.agent.md").is_file())
         gi = (self.repo / ".gitignore").read_text()
         self.assertIn("Automated Processes/**", gi)
         self.assertIn("!Automated Processes/**/README.md", gi)
         self.assertIn("gitignore check OK", p.stdout)
 
-    def test_in_repo_custom_relative_root_rewrites_gitignore(self):
+    def test_in_repo_data_root_is_refused_without_scaffold(self):
         p = _setup_sh(self.repo, "--data-root", "Client Data/Processes", "--yes")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("must be outside the repo", p.stderr + p.stdout)
+        self.assertFalse((self.repo / "Client Data").exists())
+        self.assertFalse((self.repo / "flow.project.json").exists())
+
+    def test_in_repo_custom_relative_root_rewrites_gitignore(self):
+        p = _setup_sh(self.repo, "--scaffold", "--data-root", "Client Data/Processes", "--yes")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue((self.repo / "Client Data" / "Processes" / "Month End Claims" / "202611" / "validation").is_dir())
         gi = (self.repo / ".gitignore").read_text()
@@ -1027,6 +1064,9 @@ class SetupSh(unittest.TestCase):
     def test_absolute_path_inside_repo_warns(self):
         self.repo.mkdir()
         p = _setup_sh(self.repo, "--data-root", str(self.repo / "data-in-repo"), "--yes")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("must be outside the repo", p.stderr + p.stdout)
+        p = _setup_sh(self.repo, "--scaffold", "--data-root", str(self.repo / "data-in-repo"), "--yes")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("absolute path INSIDE the repo", p.stderr + p.stdout)
         self.assertIn("data-in-repo/**", (self.repo / ".gitignore").read_text())
@@ -1089,14 +1129,24 @@ class SetupPs1(unittest.TestCase):
         for d in ("reference", "input", "output", "output/archive", "validation"):
             self.assertTrue((self.ext / "Month End Claims" / "202611" / d / "README.md").is_file(), d)
         self.assertFalse((self.repo / "Automated Processes").exists())
-        self.assertNotIn("Automated Processes", (self.repo / ".gitignore").read_text())
+        self.assertFalse((self.repo / ".gitignore").exists())
+        self.assertFalse((self.repo / ".github").exists())
+        self.assertFalse((self.repo / "tools").exists())
+        rel = sorted(f.relative_to(self.repo).as_posix() for f in self.repo.rglob("*")
+                     if f.is_file() and ".git" not in f.parts and "__pycache__" not in f.parts)
+        self.assertEqual(rel, ["flow.project.json"])
         before = tree(self.repo)
         p2 = self.ps()
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         self.assertEqual(tree(self.repo), before)
-        # default, no terminal: in the repo
+        # default, no terminal, no data root: refused
         self.repo = self.tmp / "repo2"
         p = self.ps()
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("A data root is required", p.stderr + p.stdout)
+        # -Scaffold restores the old in-repo default
+        self.repo = self.tmp / "repo3"
+        p = self.ps("-Scaffold")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads((self.repo / "flow.project.json").read_text())["paths"]["data_root"], "Automated Processes")
         self.assertIn("Automated Processes/**", (self.repo / ".gitignore").read_text())

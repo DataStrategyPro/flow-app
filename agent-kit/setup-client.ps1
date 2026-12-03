@@ -1,20 +1,23 @@
 <#
 .SYNOPSIS
-  Set up a client automation repo with the Flow agent kit (Windows PowerShell 5.1+ or PowerShell 7).
+  Point a process repo at a Flow process and an external data folder (Windows PowerShell 5.1+ or PowerShell 7).
 .DESCRIPTION
-  Copies .github (agent, instructions, skills), .vscode/mcp.json, .mcp.json, the .gitignore block, the folder scaffold,
-  tools and templates; writes flow.project.json; verifies the Flow MCP connection and the Flow process. The token is never printed.
+  Default: writes only flow.project.json in the repo (the pointer). Period folders are created under the data root, never in the repo.
+  The Copilot agent, skills, tools and src/sql/tests folders are NOT copied unless you pass -Scaffold.
+  Verifies the Flow MCP connection and the Flow process. The token is never printed.
   The token must be in env var FLOWKB_MCP_TOKEN (never a parameter).
-  -DataRoot: where client data lives. Default "Automated Processes" inside the repo (gitignored). Or an external folder such as a
-  OneDrive-mapped SharePoint root, e.g. -DataRoot "%OneDrive%\Site\Automated Processes" (~, $VAR, ${VAR} and %VAR% are expanded;
-  the text you give is what is saved in flow.project.json, so prefer a variable, or set FLOWKB_DATA_ROOT per machine).
-  A missing EXTERNAL root is not created silently (an unsynced OneDrive folder would become a stray local copy): add -CreateDataRoot, or answer yes at the prompt.
-  Layout under it: <DataRoot>\<process>\<YYYYMM>\{reference,input,output,output\archive,validation}. Without -DataRoot a terminal
-  is asked; -NonInteractive (alias -Yes), or no terminal, takes the default. FLOWKB_DATA_ROOT (or DATA_ROOT) overrides it at run time.
+  -DataRoot: folder, outside the repo, where client data is read and written (a OneDrive-mapped SharePoint root, etc.),
+  e.g. -DataRoot "%OneDrive%\Site\Automated Processes" (~, $VAR, ${VAR} and %VAR% are expanded; the text you give is
+  saved in flow.project.json, so prefer a variable, or set FLOWKB_DATA_ROOT per machine). If -DataRoot is omitted,
+  FLOWKB_DATA_ROOT (or DATA_ROOT) is used; otherwise setup asks in a terminal, or exits when -NonInteractive is set
+  and no path is available. A missing data root is not created silently: add -CreateDataRoot, or answer yes at the prompt.
+  Layout under it: <DataRoot>\<process>\<YYYYMM>\{reference,input,output,output\archive,validation}.
+  -Scaffold: also copy the kit into the repo (agent, skills, tools, .gitignore, src/sql/tests) and allow an in-repo
+  data root (default "Automated Processes", gitignored). FLOWKB_DATA_ROOT (or DATA_ROOT) overrides paths.data_root at run time.
 .EXAMPLE
-  .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims"
+  .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims" -DataRoot "%OneDrive%\Site\Automated Processes"
 .EXAMPLE
-  .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims" -DataRoot "C:\Users\me\OneDrive - Org\Site\Automated Processes" -NonInteractive
+  .\setup-client.ps1 -Repo C:\work\client-automation -FlowUrl http://127.0.0.1:5001 -ProcessId 3 -Process "Month End Claims" -Scaffold
 #>
 [CmdletBinding()]
 param(
@@ -32,6 +35,7 @@ param(
   [string]$DataRoot = '',
   [switch]$CreateDataRoot,
   [Alias('Yes')][switch]$NonInteractive,
+  [switch]$Scaffold,
   [Alias('ListProjects')][switch]$ListProcesses
 )
 $ErrorActionPreference = 'Stop'
@@ -144,16 +148,31 @@ $existingRoot = ''
 if ((Test-Path -LiteralPath $fp) -and -not $Force) {
   try { $existingRoot = [string]((ReadText $fp | ConvertFrom-Json).paths.data_root) } catch { $existingRoot = '' }
 }
+$envRootRaw = if ($env:FLOWKB_DATA_ROOT) { [string]$env:FLOWKB_DATA_ROOT } elseif ($env:DATA_ROOT) { [string]$env:DATA_ROOT } else { '' }
 if ($existingRoot) {
   $DataRootRaw = $existingRoot
   if ($DataRoot -and $DataRoot -ne $existingRoot) { Warn 'flow.project.json already sets paths.data_root, so -DataRoot was NOT applied. Re-run with -Force to change it.' }
 } elseif ($DataRoot) { $DataRootRaw = $DataRoot }
-elseif (-not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-  Write-Host "Where should client data live (reference, input, output, validation folders)?"
-  Write-Host "  Enter = '$DefaultRoot' inside this repo (gitignored), or a folder such as your OneDrive-mapped SharePoint root."
-  $ans = Read-Host "Data root [$DefaultRoot]"
-  $DataRootRaw = if ($ans) { $ans } else { $DefaultRoot }
-} else { $DataRootRaw = $DefaultRoot }
+elseif ($envRootRaw) {
+  $DataRootRaw = $envRootRaw
+  Info 'using data root from FLOWKB_DATA_ROOT / DATA_ROOT'
+} elseif ($Scaffold) {
+  if (-not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    Write-Host "Where should client data live (reference, input, output, validation folders)?"
+    Write-Host "  Enter = '$DefaultRoot' inside this repo (gitignored), or a folder such as your OneDrive-mapped SharePoint root."
+    $ans = Read-Host "Data root [$DefaultRoot]"
+    $DataRootRaw = if ($ans) { $ans } else { $DefaultRoot }
+  } else { $DataRootRaw = $DefaultRoot }
+} elseif (-not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+  Write-Host "Where should client data live? This must be a folder OUTSIDE the repo."
+  Write-Host "  Example: a OneDrive-mapped SharePoint root. Or set FLOWKB_DATA_ROOT."
+  Write-Host "  Pass -Scaffold if you want the old in-repo '$DefaultRoot' layout and kit files."
+  $ans = Read-Host "Data root"
+  if (-not $ans) { Fail 'A data root is required. Pass -DataRoot PATH, set FLOWKB_DATA_ROOT, or use -Scaffold.' }
+  $DataRootRaw = $ans
+} else {
+  Fail 'A data root is required. Pass -DataRoot PATH or set FLOWKB_DATA_ROOT. In-repo folders are no longer created by default (use -Scaffold to restore the old layout).'
+}
 $DataRootRaw = $DataRootRaw.Trim()
 if (-not $DataRootRaw) { $DataRootRaw = $DefaultRoot }
 if ($DataRootRaw -match '^__.*__$') { Fail "-DataRoot '$DataRootRaw' is an unfilled placeholder" }
@@ -164,6 +183,9 @@ $drFull = if ([System.IO.Path]::IsPathRooted($drExp)) { [System.IO.Path]::GetFul
 $drFull = $drFull.TrimEnd('\', '/')
 if ($drFull.Equals($Repo.TrimEnd('\', '/'), $StrCmp)) { Fail 'The data root must not be the repo root itself.' }
 $DrInside = Test-Under $drFull $Repo
+if ($DrInside -and -not $Scaffold -and -not $existingRoot) {
+  Fail "The data root must be outside the repo (got '$drFull'). Point -DataRoot or FLOWKB_DATA_ROOT at an external folder, or pass -Scaffold to allow an in-repo data root."
+}
 if (-not (Test-Path -LiteralPath $drFull)) {
   if ($DrInside) { New-Item -ItemType Directory -Path $drFull -Force | Out-Null }
   elseif (Test-Path -LiteralPath (Split-Path -Parent $drFull)) {
@@ -181,6 +203,10 @@ if ($DrInside) {
   $DrRel = $DrPhys.Substring($Repo.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')
   if ([System.IO.Path]::IsPathRooted($DataRootRaw) -or $DataRootRaw.StartsWith('~')) { Warn "The data root '$DataRootRaw' is an absolute path INSIDE the repo. Prefer a relative path ('$DrRel') so the repo stays portable." }
   $DrShow = $DrRel
+  if (-not $Scaffold) {
+    if ($existingRoot) { Warn "paths.data_root is inside the repo ('$DrShow'). Kit files were not copied. Re-run with -Scaffold if you want the old in-repo kit layout." }
+    else { Fail "The data root must be outside the repo (got '$DrShow'). Point -DataRoot or FLOWKB_DATA_ROOT at an external folder, or pass -Scaffold to allow an in-repo data root." }
+  }
 } else { $DrRel = ''; $DrShow = $DrPhys }
 if ($env:FLOWKB_DATA_ROOT -or $env:DATA_ROOT) { Warn 'FLOWKB_DATA_ROOT / DATA_ROOT is set in this session: scripts will use it instead of paths.data_root (precedence: env > config > default).' }
 function Get-GitignoreBlock {   # the managed block, with the data-root rules for where the data really is
@@ -203,6 +229,7 @@ function Put($rel, $dstRel) {
   }
   Copy-Item -LiteralPath $src -Destination $dst -Force; $script:copied++
 }
+if ($Scaffold) {
 $static = @(
   '.github/agents/excel-decomposer.agent.md', '.github/instructions/sql.instructions.md', '.github/instructions/python.instructions.md',
   '.github/skills/decompose-workbook/SKILL.md', '.github/skills/replicate-input/SKILL.md', '.github/skills/run-verification/SKILL.md',
@@ -244,6 +271,7 @@ foreach ($f in @('.mcp.json', '.vscode/mcp.json', 'docs/github-coding-agent-mcp.
 # history files are never overwritten
 $wl = Join-Path $Repo 'docs/WORKING_LOG.md'
 if (-not (Test-Path -LiteralPath $wl)) { New-Item -ItemType Directory -Path (Split-Path -Parent $wl) -Force | Out-Null; Copy-Item (Join-Path $Tpl 'docs/WORKING_LOG.md') $wl }
+}
 $exSrc = Join-Path $Tpl 'Automated Processes/_EXAMPLE Process'
 if (-not (Test-Path -LiteralPath (Join-Path $DrPhys 'README.md'))) { Copy-Item (Join-Path $Tpl 'Automated Processes/README.md') (Join-Path $DrPhys 'README.md') }
 if ($DrInside) {   # the example period is only copied for an in-repo data root (it is documentation, not data)
@@ -261,6 +289,7 @@ foreach ($d in @('reference', 'validation', 'input', 'output', 'output/archive')
   if (-not (Test-Path -LiteralPath $rd)) { Copy-Item (Join-Path $ex "$d/README.md") $rd }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $pdir 'README.md'))) { Copy-Item (Join-Path $ex 'README.md') (Join-Path $pdir 'README.md') }
+if ($Scaffold) {
 foreach ($d in @("src/$Slug", "sql/$Slug/mappings", "tests/verification/$Slug")) {
   $dd = Join-Path $Repo $d; New-Item -ItemType Directory -Path $dd -Force | Out-Null
   $k = Join-Path $dd '.gitkeep'; if (-not (Test-Path -LiteralPath $k)) { WriteText $k '' }
@@ -283,6 +312,7 @@ if ($cur.Contains($begin)) {
   $cur = if ($cur.Trim().Length -gt 0) { $cur.TrimEnd() + "`n`n" + $block } else { $block }
   WriteText $gi $cur; Info '.gitignore: managed block added'
 }
+}
 
 # flow.project.json
 if ((Test-Path -LiteralPath $fp) -and -not $Force) {
@@ -295,7 +325,9 @@ if ((Test-Path -LiteralPath $fp) -and -not $Force) {
 }
 
 # ---- 3. checks ----
-foreach ($f in @('flow.project.json', '.mcp.json', '.vscode/mcp.json')) {
+$jsonFiles = @('flow.project.json')
+if ($Scaffold) { $jsonFiles += @('.mcp.json', '.vscode/mcp.json') }
+foreach ($f in $jsonFiles) {
   try { $null = (ReadText (Join-Path $Repo $f)) | ConvertFrom-Json } catch { Fail "$f is not valid JSON" }
 }
 if (-not $DrInside) { Info 'data root is outside the repo: client data, unmasked validation results and profiles never land in a tracked folder' }
@@ -311,24 +343,39 @@ $pyCmd = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else
 if ($pyCmd) {   # the runtime resolver must agree with what was just scaffolded (unless an env var overrides it on purpose)
   Push-Location $Repo
   try {
-    $res = (& $pyCmd -B -c 'import os,sys; sys.path.insert(0,"tools/checks"); import check_common as cc; c,r=cc.load_cfg("flow.project.json"); i=cc.data_root_info(c,r); print(os.path.realpath(str(i["path"])))' 2>$null | Out-String).Trim()
+    $env:FLOWKB_KIT_CHECKS = (Join-Path $Tpl 'tools/checks')
+    $res = (& $pyCmd -B -c 'import os,sys; sys.path.insert(0,os.environ["FLOWKB_KIT_CHECKS"]); import check_common as cc; c,r=cc.load_cfg("flow.project.json"); i=cc.data_root_info(c,r); print(os.path.realpath(str(i["path"])))' 2>$null | Out-String).Trim()
   } catch { $res = '' }
   Pop-Location
-  if (-not $res) { Warn 'could not run the data-root resolver (tools/checks/check_common.py); check paths.data_root in flow.project.json.' }
+  if (-not $res) { Warn 'could not run the data-root resolver (agent-kit/template/tools/checks/check_common.py); check paths.data_root in flow.project.json.' }
   elseif (($res -ne $DrPhys) -and -not ($env:FLOWKB_DATA_ROOT -or $env:DATA_ROOT)) { Warn "the runtime resolver reads the data root as '$res', not '$DrPhys'. Check paths.data_root." }
   else { Info "data root OK: $DrPhys" }
 }
-if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command py -ErrorAction SilentlyContinue)) { Warn 'Python not found: install Python 3.10+ for the profiler and verification scripts (pip install -r tools/requirements.txt).' }
+if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command py -ErrorAction SilentlyContinue)) { Warn 'Python not found: install Python 3.10+ for the profiler and verification scripts.' }
 if (-not $env:FLOWKB_MCP_TOKEN) { Warn 'FLOWKB_MCP_TOKEN is not set in this session. VS Code must be started from an environment that has it (user env var, then restart VS Code).' }
 
 Write-Host ""
-Write-Host "Done: $($script:copied) file(s) written, $($script:skipped) kept. Nothing was committed."
-Write-Host "  Flow:     $FlowUrl  | Flow process $ProcessId `"$ProcessName`""
-Write-Host "  Process:  `"$Process`" (slug $Slug), period $Period"
-Write-Host "  Data:     $DrShow  (paths.data_root = `"$DataRootRaw`"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)"
-Write-Host "Next:"
-Write-Host "  1. Put the original workbook and any notes in:  $pdirRel/reference/   (input files in input/; the folder a file sits in sets its role)"
-Write-Host "  2. (once) pip install -r tools/requirements.txt"
-Write-Host "  3. Open the repo in VS Code (restarted after setting FLOWKB_MCP_TOKEN), start the flowKb MCP server"
-Write-Host "     (Chat > Customizations > MCP Servers), choose agent 'excel-decomposer' and run /decompose-workbook (an agent skill; type / in chat)."
-Write-Host "  4. Review .gitignore and 'git status' before the first commit."
+if ($Scaffold) {
+  Write-Host "Done: $($script:copied) file(s) written, $($script:skipped) kept. Nothing was committed. Kit files were copied (-Scaffold)."
+  Write-Host "  Flow:     $FlowUrl  | Flow process $ProcessId `"$ProcessName`""
+  Write-Host "  Process:  `"$Process`" (slug $Slug), period $Period"
+  Write-Host "  Data:     $DrShow  (paths.data_root = `"$DataRootRaw`"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)"
+  Write-Host "Next:"
+  Write-Host "  1. Put the original workbook and any notes in:  $pdirRel/reference/   (input files in input/; the folder a file sits in sets its role)"
+  Write-Host "  2. (once) pip install -r tools/requirements.txt"
+  Write-Host "  3. Open the repo in VS Code (restarted after setting FLOWKB_MCP_TOKEN), start the flowKb MCP server"
+  Write-Host "     (Chat > Customizations > MCP Servers), choose agent 'excel-decomposer' and run /decompose-workbook (an agent skill; type / in chat)."
+  Write-Host "  4. Review .gitignore and 'git status' before the first commit."
+} else {
+  Write-Host "Done: $($script:copied) file(s) written, $($script:skipped) kept. Nothing was committed."
+  Write-Host "  The process repo has only the pointer file flow.project.json (no kit folders)."
+  Write-Host "  Flow:     $FlowUrl  | Flow process $ProcessId `"$ProcessName`""
+  Write-Host "  Process:  `"$Process`" (slug $Slug), period $Period"
+  Write-Host "  Data:     $DrShow  (paths.data_root = `"$DataRootRaw`"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)"
+  Write-Host "Next:"
+  Write-Host "  1. Put the original workbook and any notes in:  $pdirRel/reference/   (input files in input/; the folder a file sits in sets its role)"
+  Write-Host "  2. Tools stay in the Flow agent-kit. From the process repo run, for example:"
+  Write-Host "     python $(Join-Path $Tpl 'tools/scaffold_period.py') --period $Period"
+  Write-Host "  3. To also copy the Copilot agent, skills and tools into this repo, re-run with -Scaffold."
+  Write-Host "  4. Review 'git status' before the first commit (expect only flow.project.json, unless you already had other files)."
+}

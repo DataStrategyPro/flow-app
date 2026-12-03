@@ -160,8 +160,14 @@ def load_cfg(start=None):
     here = Path(start or __file__).resolve()
     for p in [Path.cwd()] + list(here.parents):
         f = p / "flow.project.json"
-        if f.is_file():
-            return json.loads(f.read_text(encoding="utf8")), p
+        if not f.is_file():
+            continue
+        data = json.loads(f.read_text(encoding="utf8"))
+        # the kit template still has __PLACEHOLDER__ values; never treat it as a live project
+        raw = json.dumps(data)
+        if "__FLOW_MCP_URL__" in raw or "__PROCESS_NAME__" in raw or "__DATA_ROOT__" in raw:
+            continue
+        return data, p
     sys.exit("flow.project.json not found")
 
 

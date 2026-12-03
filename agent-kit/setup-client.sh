@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
-# Set up a client automation repo with the Flow agent kit (Linux, macOS, Git Bash, WSL).
-# Copies .github (agent, instructions, skills), .vscode/mcp.json, .mcp.json, .gitignore block, folder scaffold, tools and
-# templates; writes flow.project.json; verifies the Flow MCP connection and the Flow process. The token is never printed.
+# Point a process repo at a Flow process and an external data folder (Linux, macOS, Git Bash, WSL).
+# Default: writes only flow.project.json in the repo (the pointer). Period folders are created under the
+# data root, never in the repo. The Copilot agent, skills, tools and src/sql/tests folders are NOT copied
+# unless you pass --scaffold. Verifies the Flow MCP connection and the Flow process. The token is never printed.
 #
 # List process ids: ./setup-client.sh --flow-url URL --list-processes   (--list-projects still works)
 # Usage: ./setup-client.sh --repo PATH --flow-url URL --process-id N --process "Process Name" \
-#          [--period YYYYMM] [--process-name NAME] [--slug slug] [--force] [--skip-verify]
+#          --data-root PATH [--period YYYYMM] [--process-name NAME] [--slug slug] [--force] [--skip-verify]
 #          (--project-id and --project-name are accepted as aliases of --process-id and --process-name)
-#          [--remove-old-prompts]   (delete the kit's old .github/prompts/*.prompt.md; the skills replace them)
-#          [--data-root PATH] [--create-data-root] [--yes|--non-interactive]
-#          --data-root: where client data lives. Default "Automated Processes" under the repo (gitignored). Or an external folder
-#          such as a OneDrive-mapped SharePoint root ('~', $VAR, ${VAR} and %VAR% are expanded; the text you give is what is saved
-#          in flow.project.json, so prefer e.g. '%OneDrive%/Site/Automated Processes' or set FLOWKB_DATA_ROOT per machine).
-#          A missing EXTERNAL root is not created silently (an unsynced OneDrive folder would become a stray local copy):
+#          [--create-data-root] [--yes|--non-interactive] [--scaffold]
+#          [--remove-old-prompts]   (with --scaffold: delete the kit's old .github/prompts/*.prompt.md)
+#          --data-root: folder, outside the repo, where client data is read and written (a OneDrive-mapped
+#          SharePoint root, etc.). '~', $VAR, ${VAR} and %VAR% are expanded; the text you give is saved as
+#          paths.data_root in flow.project.json, so prefer e.g. '%OneDrive%/Site/Automated Processes' or set
+#          FLOWKB_DATA_ROOT per machine. If --data-root is omitted, FLOWKB_DATA_ROOT (or DATA_ROOT) is used;
+#          otherwise setup asks in a terminal, or exits when --yes is set and no path is available.
+#          A missing data root is not created silently (an unsynced OneDrive folder would become a stray local copy):
 #          add --create-data-root, or answer yes at the prompt.
 #          Layout under it: <data-root>/<process>/<YYYYMM>/{reference,input,output,output/archive,validation}.
-#          Without --data-root, a terminal is asked; --yes / --non-interactive (or no terminal) takes the default.
-# Env:   FLOWKB_MCP_TOKEN must be set (not passed as an argument). FLOWKB_DATA_ROOT (or DATA_ROOT) overrides paths.data_root at run time.
+#          --scaffold: also copy the kit into the repo (agent, skills, tools, .gitignore, src/sql/tests) and
+#          allow an in-repo data root (default "Automated Processes", gitignored).
+# Env:   FLOWKB_MCP_TOKEN must be set (not passed as an argument). FLOWKB_DATA_ROOT (or DATA_ROOT) overrides
+#        paths.data_root at run time, and is used as the data root when --data-root is omitted.
 set -euo pipefail
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TPL="$KIT/template"
-REPO=""; FLOW_URL=""; PROJECT_ID=""; PROCESS=""; PERIOD="$(date +%Y%m)"; PNAME=""; CLIENT=""; SLUG=""; FORCE=0; SKIP=0; LIST=0; RMPROMPTS=0; DATA_ROOT_ARG=""; DATA_ROOT_SET=0; NONINT=0; CREATE_ROOT=0
+REPO=""; FLOW_URL=""; PROJECT_ID=""; PROCESS=""; PERIOD="$(date +%Y%m)"; PNAME=""; CLIENT=""; SLUG=""; FORCE=0; SKIP=0; LIST=0; RMPROMPTS=0; DATA_ROOT_ARG=""; DATA_ROOT_SET=0; NONINT=0; CREATE_ROOT=0; SCAFFOLD=0
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN:  $*" >&2; }
 info() { echo "       $*"; }
-usage(){ sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage(){ sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -43,6 +48,7 @@ while [ $# -gt 0 ]; do
     --data-root) [ $# -ge 2 ] || die "--data-root needs a path"; DATA_ROOT_ARG="$2"; DATA_ROOT_SET=1; shift 2;;
     --data-root=*) DATA_ROOT_ARG="${1#--data-root=}"; DATA_ROOT_SET=1; shift;;
     --create-data-root) CREATE_ROOT=1; shift;;
+    --scaffold) SCAFFOLD=1; shift;;
     --yes|-y|--non-interactive) NONINT=1; shift;;
     --skip-verify) SKIP=1; shift;;
     --list-processes|--list-projects) LIST=1; shift;;
@@ -196,18 +202,32 @@ REAL_REPO="$(cd "$REPO" && pwd -P)"
 FP="$REPO/flow.project.json"
 EXISTING_ROOT=""
 [ -e "$FP" ] && [ "$FORCE" -eq 0 ] && EXISTING_ROOT="$(json_data_root "$FP")"
+ENV_ROOT_RAW="${FLOWKB_DATA_ROOT:-${DATA_ROOT:-}}"
 if [ -n "$EXISTING_ROOT" ]; then
   DR_RAW="$EXISTING_ROOT"
   if [ "$DATA_ROOT_SET" -eq 1 ] && [ -n "$DATA_ROOT_ARG" ] && [ "$DATA_ROOT_ARG" != "$EXISTING_ROOT" ]; then
     warn "flow.project.json already sets paths.data_root, so --data-root was NOT applied. Re-run with --force to change it."
   fi
 elif [ "$DATA_ROOT_SET" -eq 1 ] && [ -n "$DATA_ROOT_ARG" ]; then DR_RAW="$DATA_ROOT_ARG"
+elif [ -n "$ENV_ROOT_RAW" ]; then
+  DR_RAW="$ENV_ROOT_RAW"
+  info "using data root from FLOWKB_DATA_ROOT / DATA_ROOT"
+elif [ "$SCAFFOLD" -eq 1 ]; then
+  if [ "$NONINT" -eq 0 ] && [ -t 0 ]; then
+    echo "Where should client data live (reference, input, output, validation folders)?"
+    echo "  Enter = '$DEFAULT_ROOT' inside this repo (gitignored), or a folder such as your OneDrive-mapped SharePoint root."
+    printf 'Data root [%s]: ' "$DEFAULT_ROOT"; read -r DR_RAW || DR_RAW=""
+    DR_RAW="${DR_RAW:-$DEFAULT_ROOT}"
+  else DR_RAW="$DEFAULT_ROOT"; fi
 elif [ "$NONINT" -eq 0 ] && [ -t 0 ]; then
-  echo "Where should client data live (reference, input, output, validation folders)?"
-  echo "  Enter = '$DEFAULT_ROOT' inside this repo (gitignored), or a folder such as your OneDrive-mapped SharePoint root."
-  printf 'Data root [%s]: ' "$DEFAULT_ROOT"; read -r DR_RAW || DR_RAW=""
-  DR_RAW="${DR_RAW:-$DEFAULT_ROOT}"
-else DR_RAW="$DEFAULT_ROOT"; fi
+  echo "Where should client data live? This must be a folder OUTSIDE the repo."
+  echo "  Example: a OneDrive-mapped SharePoint root. Or set FLOWKB_DATA_ROOT."
+  echo "  Pass --scaffold if you want the old in-repo '$DEFAULT_ROOT' layout and kit files."
+  printf 'Data root: '; read -r DR_RAW || DR_RAW=""
+  [ -n "$DR_RAW" ] || die "A data root is required. Pass --data-root PATH, set FLOWKB_DATA_ROOT, or use --scaffold."
+else
+  die "A data root is required. Pass --data-root PATH or set FLOWKB_DATA_ROOT. In-repo folders are no longer created by default (use --scaffold to restore the old layout)."
+fi
 DR_RAW="${DR_RAW%"${DR_RAW##*[![:space:]]}"}"; DR_RAW="${DR_RAW#"${DR_RAW%%[![:space:]]*}"}"
 [ -n "$DR_RAW" ] || DR_RAW="$DEFAULT_ROOT"
 case "$DR_RAW" in __*__) die "--data-root '$DR_RAW' is an unfilled placeholder";; esac
@@ -219,6 +239,9 @@ else DR_EXP="${DR_EXP//\\//}"; fi
 case "$DR_EXP" in /*) DR_ABS="$(norm_abs "$DR_EXP")";; *) DR_ABS="$(norm_abs "$REAL_REPO/$DR_EXP")";; esac
 if under "$DR_ABS" "$REAL_REPO"; then DR_INSIDE=1; else DR_INSIDE=0; fi
 if [ "$DR_ABS" = "$REAL_REPO" ]; then die "The data root must not be the repo root itself."; fi
+if [ "$DR_INSIDE" -eq 1 ] && [ "$SCAFFOLD" -eq 0 ] && [ -z "$EXISTING_ROOT" ]; then
+  die "The data root must be outside the repo (got '${DR_ABS#"$REAL_REPO"/}'). Point --data-root or FLOWKB_DATA_ROOT at an external folder, or pass --scaffold to allow an in-repo data root."
+fi
 if [ ! -d "$DR_ABS" ]; then
   if [ "$DR_INSIDE" -eq 1 ]; then mkdir -p "$DR_ABS"
   elif [ -d "$(dirname "$DR_ABS")" ]; then
@@ -236,6 +259,13 @@ if [ "$DR_INSIDE" -eq 1 ]; then
   DR_REL="${DR_PHYS#"$REAL_REPO"/}"
   case "$DR_RAW" in /*|[A-Za-z]:[\\/]*|'~'*) warn "The data root '$DR_RAW' is an absolute path INSIDE the repo. Prefer a relative path ('$DR_REL') so the repo stays portable.";; esac
   DR_SHOW="$DR_REL"
+  if [ "$SCAFFOLD" -eq 0 ]; then
+    if [ -n "$EXISTING_ROOT" ]; then
+      warn "paths.data_root is inside the repo ('$DR_SHOW'). Kit files were not copied. Re-run with --scaffold if you want the old in-repo kit layout."
+    else
+      die "The data root must be outside the repo (got '$DR_SHOW'). Point --data-root or FLOWKB_DATA_ROOT at an external folder, or pass --scaffold to allow an in-repo data root."
+    fi
+  fi
 else DR_REL=""; DR_SHOW="$DR_PHYS"; fi
 if [ -n "${FLOWKB_DATA_ROOT:-}${DATA_ROOT:-}" ]; then
   warn "FLOWKB_DATA_ROOT / DATA_ROOT is set in this shell: scripts will use it instead of paths.data_root (precedence: env > config > default)."
@@ -260,7 +290,8 @@ put() {  # put <src> <dst-rel> : copy a file unless it exists (unless --force)
 }
 sub_url() { sed "s#__FLOW_MCP_URL__#$FLOW_URL#g" "$1" > "$2"; }
 
-# static kit files
+# kit files stay out of the process repo unless --scaffold
+if [ "$SCAFFOLD" -eq 1 ]; then
 for f in .github/agents/excel-decomposer.agent.md .github/instructions/sql.instructions.md .github/instructions/python.instructions.md \
          .github/skills/decompose-workbook/SKILL.md .github/skills/replicate-input/SKILL.md .github/skills/run-verification/SKILL.md \
          .github/skills/scaffold-period/SKILL.md .github/skills/flow-status/SKILL.md .github/skills/build-checks/SKILL.md \
@@ -292,8 +323,10 @@ for f in .mcp.json .vscode/mcp.json docs/github-coding-agent-mcp.json; do
   else mkdir -p "$(dirname "$REPO/$f")"; cp "$tmp" "$REPO/$f"; copied=$((copied+1)); fi
   rm -f "$tmp"
 done
-# docs/WORKING_LOG.md and README stubs: never overwritten (they hold history)
+# docs/WORKING_LOG.md: never overwritten (it holds history)
 [ -e "$REPO/docs/WORKING_LOG.md" ] || { mkdir -p "$REPO/docs"; cp "$TPL/docs/WORKING_LOG.md" "$REPO/docs/WORKING_LOG.md"; }
+fi
+# README stubs under the data root (never in the repo unless the data root itself is in-repo with --scaffold)
 [ -e "$DR_PHYS/README.md" ] || cp "$TPL/Automated Processes/README.md" "$DR_PHYS/README.md"
 if [ "$DR_INSIDE" -eq 1 ]; then   # the example period is only copied for an in-repo data root (it is documentation, not data)
   mkdir -p "$DR_PHYS/_EXAMPLE Process"; cp -n "$TPL/Automated Processes/_EXAMPLE Process/README.md" "$DR_PHYS/_EXAMPLE Process/README.md" 2>/dev/null || true
@@ -308,6 +341,7 @@ for d in reference validation input output output/archive; do
   mkdir -p "$PDIR_ABS/$d"; [ -e "$PDIR_ABS/$d/README.md" ] || cp "$EX/$d/README.md" "$PDIR_ABS/$d/README.md"
 done
 [ -e "$PDIR_ABS/README.md" ] || cp "$EX/README.md" "$PDIR_ABS/README.md"
+if [ "$SCAFFOLD" -eq 1 ]; then
 mkdir -p "$REPO/src/$SLUG" "$REPO/sql/$SLUG/mappings" "$REPO/tests/verification/$SLUG"
 for d in "src/$SLUG" "sql/$SLUG/mappings" "tests/verification/$SLUG"; do [ -e "$REPO/$d/.gitkeep" ] || : > "$REPO/$d/.gitkeep"; done
 
@@ -321,6 +355,7 @@ if grep -qF "$BEGIN" "$GI"; then
   else info ".gitignore: managed block already present"; fi
 else
   { [ -s "$GI" ] && echo; gitignore_block; } >> "$GI"; info ".gitignore: managed block added"
+fi
 fi
 
 # flow.project.json (always regenerated from the verified values, unless it exists and --force is not set)
@@ -339,7 +374,9 @@ fi
 PY="$(command -v python3 || command -v python || true)"
 if [ -n "$PY" ]; then
   "$PY" -c "import json,sys; json.load(open(sys.argv[1]))" "$FP" || die "flow.project.json is not valid JSON"
-  for f in .mcp.json .vscode/mcp.json; do "$PY" -c "import json,sys; json.load(open(sys.argv[1]))" "$REPO/$f" || die "$f is not valid JSON"; done
+  if [ "$SCAFFOLD" -eq 1 ]; then
+    for f in .mcp.json .vscode/mcp.json; do "$PY" -c "import json,sys; json.load(open(sys.argv[1]))" "$REPO/$f" || die "$f is not valid JSON"; done
+  fi
 fi
 if [ "$DR_INSIDE" -eq 0 ]; then
   info "data root is outside the repo: client data, unmasked validation results and profiles never land in a tracked folder"
@@ -349,18 +386,23 @@ elif [ -d "$REPO/.git" ]; then
   else warn "gitignore check FAILED: data files under '$PDIR' would not be ignored. Fix .gitignore before adding data."; fi
 fi
 if [ -n "$PY" ]; then   # the runtime resolver must agree with what was just scaffolded (unless an env var overrides it on purpose)
-  RES="$(cd "$REPO" && "$PY" -B -c 'import os,sys; sys.path.insert(0,"tools/checks"); import check_common as cc; c,r=cc.load_cfg("flow.project.json"); i=cc.data_root_info(c,r); print(os.path.realpath(str(i["path"])))' 2>/dev/null || true)"
-  if [ -z "$RES" ]; then warn "could not run the data-root resolver (tools/checks/check_common.py); check paths.data_root in flow.project.json."
+  RES="$(cd "$REPO" && FLOWKB_KIT_CHECKS="$TPL/tools/checks" "$PY" -B -c 'import os,sys; sys.path.insert(0,os.environ["FLOWKB_KIT_CHECKS"]); import check_common as cc; c,r=cc.load_cfg("flow.project.json"); i=cc.data_root_info(c,r); print(os.path.realpath(str(i["path"])))' 2>/dev/null || true)"
+  if [ -z "$RES" ]; then warn "could not run the data-root resolver (agent-kit/template/tools/checks/check_common.py); check paths.data_root in flow.project.json."
   elif [ "$RES" != "$DR_PHYS" ] && [ -z "${FLOWKB_DATA_ROOT:-}${DATA_ROOT:-}" ]; then warn "the runtime resolver reads the data root as '$RES', not '$DR_PHYS'. Check paths.data_root."
   else info "data root OK: $DR_PHYS"; fi
 fi
-[ -n "$PY" ] || warn "Python not found: install Python 3.10+ for the profiler and verification scripts (pip install -r tools/requirements.txt)."
+if [ -z "$PY" ]; then
+  warn "Python not found: install Python 3.10+ for the profiler and verification scripts."
+elif [ "$SCAFFOLD" -eq 1 ]; then
+  info "Python found. In the process repo: pip install -r tools/requirements.txt"
+fi
 [ -n "${FLOWKB_MCP_TOKEN:-}" ] || warn "FLOWKB_MCP_TOKEN is not set in this shell. VS Code must be started from an environment that has it."
 grep -rIl --exclude-dir=.git -E "Bearer [A-Za-z0-9._-]{16,}" "$REPO" 2>/dev/null | head -1 | grep -q . && warn "A literal bearer token appears in the repo. Remove it." || true
 
+if [ "$SCAFFOLD" -eq 1 ]; then
 cat <<EOF_DONE
 
-Done: $copied file(s) written, $skipped kept. Nothing was committed.
+Done: $copied file(s) written, $skipped kept. Nothing was committed. Kit files were copied (--scaffold).
   Flow:     $FLOW_URL  | Flow process $PROJECT_ID "${PNAME}"
   Process:  "$PROCESS" (slug $SLUG), period $PERIOD
   Data:     $DR_SHOW  (paths.data_root = "$DR_RAW"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)
@@ -371,3 +413,19 @@ Next:
      (Chat > Customizations > MCP Servers), choose agent 'excel-decomposer' and run /decompose-workbook (an agent skill; type / in chat).
   4. Review .gitignore and 'git status' before the first commit.
 EOF_DONE
+else
+cat <<EOF_DONE
+
+Done: $copied file(s) written, $skipped kept. Nothing was committed.
+  The process repo has only the pointer file flow.project.json (no kit folders).
+  Flow:     $FLOW_URL  | Flow process $PROJECT_ID "${PNAME}"
+  Process:  "$PROCESS" (slug $SLUG), period $PERIOD
+  Data:     $DR_SHOW  (paths.data_root = "$DR_RAW"; env FLOWKB_DATA_ROOT or DATA_ROOT overrides it per machine)
+Next:
+  1. Put the original workbook and any notes in:  $PDIR/reference/   (input files in input/; the folder a file sits in sets its role)
+  2. Tools stay in the Flow agent-kit. From the process repo run, for example:
+     python "$TPL/tools/scaffold_period.py" --period $PERIOD
+  3. To also copy the Copilot agent, skills and tools into this repo, re-run with --scaffold.
+  4. Review 'git status' before the first commit (expect only flow.project.json, unless you already had other files).
+EOF_DONE
+fi
