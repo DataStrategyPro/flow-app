@@ -909,6 +909,23 @@ class KitText(unittest.TestCase):
         self.assertIn("scaffold_period.py", t)
         self.assertIn("audit_data_root.py", t)
 
+    def test_ownership_extraction_guidance(self):
+        "Staff names and work emails are extracted for ownership; only genuinely sensitive personal data stops the agent."
+        c = (self.G / "copilot-instructions.md").read_text()
+        t = (self.G / "agents" / "excel-decomposer.agent.md").read_text()
+        sql = (self.G / "instructions" / "sql.instructions.md").read_text()
+        sk = (self.G / "skills" / "replicate-input" / "SKILL.md").read_text()
+        self.assertIn("Staff and role-holder names and their work email addresses should be extracted", c)
+        self.assertNotIn("PII or special-category data: stop and ask", c)
+        self.assertIn("Extract staff and role-holder names and their work email addresses", t)
+        self.assertNotIn("No emails or phone numbers unless", t)
+        self.assertNotIn("PII (names, emails, phones", t)
+        self.assertNotIn("tools unavailable; PII found;", t)
+        self.assertIn("work email addresses may be selected", sql)
+        self.assertNotIn("Do not select PII columns", sql)
+        self.assertIn("Staff-name and work-email columns may be used", sk)
+        self.assertNotIn("list any PII columns by name and stop if they are needed", sk)
+
     def test_instructions_and_skills(self):
         c = (self.G / "copilot-instructions.md").read_text()
         self.assertIn("### Never write to the data root", c)

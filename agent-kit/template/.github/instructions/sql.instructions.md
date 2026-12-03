@@ -9,6 +9,6 @@ applyTo: 'sql/**/*.sql'
 - Name every output column to match the workbook's header, snake_cased, so the verification script can join on names.
 - State filters, joins and date cut-offs explicitly; comment each business rule with its source (workbook formula, note, or confirmed with the consultant).
 - Put workbook hardcoded lookups in `sql/<slug>/mappings/` as CSV and join them explicitly. Do not bury literals in `CASE` expressions without a comment.
-- Select only the columns the comparison needs. Do not select PII columns; if needed for a key, stop and ask.
+- Select only the columns the comparison needs. Do not select sensitive personal columns (home addresses, personal phone numbers, IDs, health, salary, passwords or secrets); if those are needed for a key, stop and ask. Staff names and work email addresses may be selected when they are required to document ownership or are themselves the comparison key.
 - Probe with aggregates (`COUNT`, `SUM`, `MIN`, `MAX`) and small `LIMIT` or `TOP` samples; never dump a table to chat.
 - Match type and rounding to the workbook (decimals, currency, date grain). Rounding differences are a finding to record, not a reason to widen tolerance.

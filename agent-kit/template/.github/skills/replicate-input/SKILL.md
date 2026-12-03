@@ -11,7 +11,7 @@ disable-model-invocation: true
 Replicate the input named after the command (as it appears in Flow) from the database.
 
 1. Run Phase 0. Read the input's node, source and links in Flow.
-2. Check the DB role is read-only (`database.dsn_env_var`). Explore metadata and aggregates only; list any PII columns by name and stop if they are needed.
+2. Check the DB role is read-only (`database.dsn_env_var`). Explore metadata and aggregates only. Staff-name and work-email columns may be used when needed to document ownership. List genuinely sensitive personal columns (home addresses, personal phones, IDs, health, salary, secrets) by name and stop if those are needed.
 3. Write `sql/<slug>/process_<input_slug>.sql` (the `process_` prefix marks scripts that replicate or transform data) with the required header, then (pass `via_system` when the SQL reads from a warehouse that SAP or another system feeds, so the lineage stays) call `replace_source` with the connection details (platform, server or project, database, table, sql; no credentials) and a verification node.
 4. Create `tests/verification/<slug>/verify_<input_slug>.py` from the template and run it for the period. Before recording, call `get_process_settings` (`get_project_settings` on an older Flow) and respect the process's masking and the server's row cap. Record the run in Flow.
 5. Add the SQL file as a `code` link on the input's process node (`add_link`, path and commit sha) and the verification script as a `code` link on the verification node. Leave the input's maturity stage as it is (the replica is being proven; a person's sign-off turns it green). Report counts and the failure classification. Do not iterate further until I say so.

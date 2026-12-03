@@ -357,6 +357,13 @@ class Mcp(unittest.TestCase):
         self.assertLessEqual(set(mcp), names, "every allowed tool exists on the server")
         self.assertNotIn("maturity_summary", mcp)       # cross-process: withheld from the agent
 
+    def test_mcp_instructions_allow_ownership_emails(self):
+        import mcp_server as m
+        self.assertIn("work email addresses", m.INSTRUCTIONS)
+        self.assertIn("owner, contact, email, recipient or address fields", m.INSTRUCTIONS)
+        self.assertIn("Never send credentials", m.INSTRUCTIONS)
+        self.assertNotIn("PII means stop", m.INSTRUCTIONS)
+
     def test_mcp_calls_go_through_the_same_handlers(self):
         import mcp_server as m
         new_db()
