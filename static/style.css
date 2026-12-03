@@ -499,3 +499,18 @@ ul.maps li{flex-wrap:wrap}
 .mat-h.forward{border-left:3px solid var(--rag-g);padding-left:6px} .mat-h.back{border-left:3px solid var(--rag-r);padding-left:6px}
 .section-title.small{font-size:10px;margin:2px 0}
 .matdlg{min-width:420px}
+
+/* graph layout 3.4.3: source-system nodes, edge labels only on hover inside bundles */
+.node.t-system{width:176px;min-height:46px;padding:6px 12px 7px;cursor:default;z-index:0}
+.node.t-system::before{background:#f8fafc;border:2px solid #94a3b8;border-left:7px solid var(--sysc,#6b7280);border-radius:10px}
+.node.t-system .head{color:#64748b;font-size:9px}
+.node.t-system .head .sk{margin-left:auto;font-weight:600;letter-spacing:0;text-transform:none;color:#94a3b8}
+.node.t-system .title{cursor:inherit;user-select:none;margin-top:1px;font-size:14px}
+.node.t-system .summary{margin-top:1px;font-size:11px;color:#64748b}
+.sysfeed path.line{fill:none;stroke:#94a3b8;stroke-width:1.6;stroke-dasharray:5 4}
+.sysfeed.chain path.line{stroke:#64748b}
+/* compact nodes: long titles and summaries are cut (full text on hover, when expanded, and in the side panel) */
+.node:not(.expanded) .summary{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.node:not(.expanded):not(:focus-within) .title{max-height:3.9em;overflow:hidden}
+.edge.quiet text{display:none}
+.edge.quiet:hover text,.edge.quiet.selected text,#canvas.all-labels .edge.quiet text{display:block}
