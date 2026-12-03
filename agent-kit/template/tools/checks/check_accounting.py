@@ -239,7 +239,7 @@ def detail_sums_to_totals(rows, id_col, parent_col, amount_col, tolerance=DEFAUL
         if p:
             if p not in ids:
                 res.add("%s|parent=%s" % (_key(r, id_col), p), None, num(r.get(amount_col)), status="missing_left",
-                        reason="parent row %s is not in the data" % p)
+                        reason="parent row %s is not in the data" % p, safe_reason="parent row is not in the data")
                 continue
             kids[p] += num(r.get(amount_col)) or 0.0
             has_kid.add(p)
@@ -266,7 +266,8 @@ def intercompany_eliminates(rows, entity_col, counterparty_col, amount_col, tole
         left = bal[(a, b)]
         right = -bal[(b, a)] if (b, a) in bal else None
         res.add("%s<->%s" % (a, b), round(left, 6), None if right is None else round(right, 6),
-                reason="%s and %s disagree by %s" % (a, b, fmt(round(left - (right or 0.0), 6))))
+                reason="%s and %s disagree by %s" % (a, b, fmt(round(left - (right or 0.0), 6))),
+                safe_reason="the two sides of an entity pair disagree")
     res.add("ALL", round(sum(bal.values()), 6), 0.0, reason="intercompany does not net to zero in total")
     return res
 
@@ -332,7 +333,8 @@ def completeness(rows, period_col=None, key_col=None, expected_periods=None, exp
         for k in sorted(want | now):
             if k in want:
                 res.add("%s %s" % (key_col if isinstance(key_col, str) else "key", k), 1, 1 if k in now else None,
-                        status="match" if k in now else "missing_right", reason=None if k in now else "expected %s is missing" % k)
+                        status="match" if k in now else "missing_right", reason=None if k in now else "expected %s is missing" % k,
+                        safe_reason=None if k in now else "an expected key is missing")
     n_cur = sum(1 for r in rows if not period_col or norm_period(r.get(period_col)) == cur)
     if min_rows is not None:
         res.add("row count >= %d" % min_rows, min_rows, n_cur, status="match" if n_cur >= min_rows else "mismatch",
@@ -370,7 +372,8 @@ def duplicate_journals(rows, journal_col="journal_id", line_cols=("account", "da
     for content, js in sorted(by_content.items()):
         if len(js) > 1:
             res.add("content %s" % content[:80], 1, len(js), status="mismatch",
-                    reason="identical line posted under %d journals (%s)" % (len(js), ", ".join(sorted(js)[:5])))
+                    reason="identical line posted under %d journals (%s)" % (len(js), ", ".join(sorted(js)[:5])),
+                    safe_reason="identical line posted under %d journals" % len(js))
     if not res.rows:
         res.add("all journals", 1, 1, status="match")
     return res

@@ -6,10 +6,18 @@ Compares the FULL data locally, writes results to the period's validation/ folde
 payload (`.flow.json`) in the exact shape of Flow's `record_run` MCP tool. The agent then calls `record_run` with it.
 
 Side specs:
-  xlsx:<relative path>#<sheet>[!<header row>]   e.g. xlsx:Automated Processes/Proc/202601/reference/Book.xlsx#Calc!1
-  csv:<relative path>                            first row = header
-  sql:<relative path to .sql>                    read-only; uses the DSN in env var database.dsn_env_var; :period is substituted
-Paths are repo-relative (never absolute) so they can be recorded in Flow. No credentials are accepted or printed.
+  xlsx:<path>#<sheet>[!<bounds>]       e.g. xlsx:{process_dir}/reference/Book.xlsx#Calc!1
+      <bounds> says where the table sits on the sheet (default: header on row 1, data to the end of the sheet):
+        4  header on row 4 | 4:blank  stop at the first blank row (a control block or notes below are not read) | 4:20  last data row 20
+        A4:E8  an explicit range (first row = header) | table:Name  an Excel table | name:Name  a defined (named) range
+      e.g. xlsx:{process_dir}/reference/Book.xlsx#Report!4:blank   or   xlsx:{process_dir}/reference/Book.xlsx#!table:TeamSales
+  csv:<path>                            first row = header
+  sql:<path to .sql>                    read-only; uses the DSN in env var database.dsn_env_var; :period is substituted
+A <path> is relative to the repo root, or absolute (e.g. a OneDrive-mapped SharePoint folder); it may start with ~, use env vars,
+and use the placeholders {data_root}, {process_dir} (= <data_root>/<process>/<period>) and {period}. The data root is the env var
+FLOWKB_DATA_ROOT (or DATA_ROOT), else paths.data_root in flow.project.json, else "Automated Processes" (check_common.py).
+What Flow records is a portable reference ("<data_root>/Proc/202601/input/x.csv"), never a local absolute path.
+No credentials are accepted or printed.
 
 Row keys (optional hashing, off by default): set "hash_row_keys": true under row_results in flow.project.json. Keys are then
 replaced by "h:" + the first key_hash_length (default 12) hex characters of HMAC-SHA256(salt, key) BEFORE anything is sent,
@@ -30,6 +38,13 @@ import re
 import sys
 from pathlib import Path
 
+# The shared data-root resolver lives in tools/checks/check_common.py (found by walking up from this file or the working folder).
+for _c in [Path(__file__).resolve().parent] + list(Path(__file__).resolve().parents) + [Path.cwd()] + list(Path.cwd().parents):
+    if (_c / "tools" / "checks" / "check_common.py").is_file():
+        sys.path.insert(0, str(_c / "tools" / "checks"))
+        break
+import check_common as cc   # noqa: E402
+
 # ---- edit per target (or pass as arguments) -------------------------------------------------------------------------
 DEFAULTS = {
     "target_slug": "example_input",          # used in file names: <target>__<period>__runNN.*
@@ -46,12 +61,7 @@ ROOT = Path.cwd()
 
 
 def load_cfg():
-    here = Path(__file__).resolve()
-    for p in [ROOT] + list(here.parents):
-        f = p / "flow.project.json"
-        if f.is_file():
-            return json.loads(f.read_text(encoding="utf8")), p
-    sys.exit("flow.project.json not found")
+    return cc.load_cfg(__file__)
 
 
 def norm(h):
@@ -81,45 +91,34 @@ def iso_mtime(p):
     return dt.datetime.fromtimestamp(Path(p).stat().st_mtime, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def rel(root, p):
-    p = Path(p)
-    if p.is_absolute():
-        sys.exit("Use repo-relative paths, not absolute: %s" % p)
-    return (root / p)
+def rel(root, p, cfg=None, period=None):
+    "Absolute Path for a data path (relative to the repo root, or absolute, with {data_root}/{process_dir}/{period} placeholders)."
+    return cc.expand_spec_path(p, cfg or {}, root, period)
 
 
 # ---- loaders: each returns (rows: list[dict normalised-name -> value], meta: dict for Flow side) -------------------
-def load_xlsx(root, spec):
-    import openpyxl
+def load_xlsx(root, spec, cfg=None, period=None):
     path_s, _, rest = spec.partition("#")
-    sheet, _, hdr = rest.partition("!")
-    path = rel(root, path_s)
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    ws = wb[sheet] if sheet else wb.worksheets[0]
-    hdr_row = int(hdr or 1)
-    it = ws.iter_rows(values_only=True)
-    for _ in range(hdr_row - 1):
-        next(it)
-    head = [norm(h) if h is not None else "" for h in next(it)]
-    rows = [dict(zip(head, r)) for r in it if any(v is not None for v in r)]
-    wb.close()
-    return rows, {"ref": path_s, "sheet": ws.title, "hash": sha256_file(path), "modified": iso_mtime(path)}
+    sheet, _, bounds = rest.partition("!")
+    path = rel(root, path_s, cfg, period)
+    rows, title = cc.read_xlsx_table(path, sheet, bounds)       # bounds: N | N:blank | N:endrow | A4:E8 | table:Name | name:Name
+    return rows, {"ref": cc.portable_ref(path, cfg or {}, root), "sheet": title, "hash": sha256_file(path), "modified": iso_mtime(path)}
 
 
-def load_csv(root, spec):
-    path = rel(root, spec)
+def load_csv(root, spec, cfg=None, period=None):
+    path = rel(root, spec, cfg, period)
     with open(path, newline="", encoding="utf-8-sig") as f:
         rd = csv.reader(f)
         head = [norm(h) for h in next(rd)]
         rows = [dict(zip(head, r)) for r in rd]
-    return rows, {"ref": spec, "hash": sha256_file(path), "modified": iso_mtime(path)}
+    return rows, {"ref": cc.portable_ref(path, cfg or {}, root), "hash": sha256_file(path), "modified": iso_mtime(path)}
 
 
 FORBIDDEN_SQL = re.compile(r"\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|exec|execute|call|into)\b", re.I)
 
 
 def load_sql(root, spec, cfg, period):
-    path = rel(root, spec)
+    path = rel(root, spec, cfg, period)
     text = path.read_text(encoding="utf8")
     body = re.sub(r"--[^\n]*|/\*.*?\*/", "", text, flags=re.S).strip()
     if not re.match(r"(?is)^(select|with)\b", body) or FORBIDDEN_SQL.search(body):
@@ -137,7 +136,7 @@ def load_sql(root, spec, cfg, period):
     head = [norm(d[0]) for d in cur.description]
     rows = [dict(zip(head, r)) for r in cur.fetchall()]
     conn.close()
-    return rows, {"ref": spec, "hash": sha256_file(path), "modified": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return rows, {"ref": cc.portable_ref(path, cfg or {}, root), "hash": sha256_file(path), "modified": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
 def get_connection(dsn):
@@ -153,9 +152,9 @@ def get_connection(dsn):
 def load_side(root, spec, cfg, period):
     kind, _, rest = spec.partition(":")
     if kind == "xlsx":
-        return load_xlsx(root, rest)
+        return load_xlsx(root, rest, cfg, period)
     if kind == "csv":
-        return load_csv(root, rest)
+        return load_csv(root, rest, cfg, period)
     if kind == "sql":
         return load_sql(root, rest, cfg, period)
     sys.exit("Unknown side spec %r (use xlsx:, csv: or sql:)" % spec)
@@ -252,7 +251,7 @@ def lookup(cfg, root, a):
     wanted = a.lookup_hash.strip()
     toks = wanted.split("|")      # hashed tokens start with "h:"; anything else (e.g. a value-column suffix) is plain
     ntok = len(toks)
-    vdir = root / cfg["paths"]["data_root"] / cfg["process"]["name"] / a.period / "validation"
+    vdir = cc.validation_dir(cfg, root, a.period)
     pat = "%s__%s__run*.csv" % ((a.target_slug if a.target_slug != DEFAULTS["target_slug"] else "*"), a.period)
     found = 0
     for f in sorted(vdir.glob(pat)):
@@ -264,7 +263,7 @@ def lookup(cfg, root, a):
                     print("%s: key %s (left %s, right %s, %s)" % (f.name, "|".join(parts), r["left"], r["right"], r["status"]))
                     found += 1
     if not found:
-        print("No local row hashes to %s in %s (same salt? same period?)" % (wanted, vdir.relative_to(root)))
+        print("No local row hashes to %s in %s (same salt? same period?)" % (wanted, cc.portable_ref(vdir, cfg, root)))
     return 0 if found else 1
 
 
@@ -308,13 +307,12 @@ def main(argv=None):
     counts = {s: sum(1 for r in res if r["status"] == s) for s in ("match", "mismatch", "missing_left", "missing_right")}
     matched = counts["mismatch"] + counts["missing_left"] + counts["missing_right"] == 0 and len(res) > 0
 
-    # local files (full, UNMASKED; gitignored folder)
-    proc, period = cfg["process"]["name"], a.period
-    vdir = root / cfg["paths"]["data_root"] / proc / period / "validation"
-    vdir.mkdir(parents=True, exist_ok=True)
+    # local files (full, UNMASKED; under the data root, never in a tracked folder)
+    period = a.period
+    vdir = cc.validation_dir(cfg, root, period, create=True)      # under the data root: outside the repo when it is external
     run_no = 1 + len(list(vdir.glob("%s__%s__run*.csv" % (a.target_slug, period))))
     stem = "%s__%s__run%02d" % (a.target_slug, period, run_no)
-    with open(vdir / (stem + ".csv"), "w", newline="", encoding="utf8") as f:
+    with cc.safe_open(vdir / (stem + ".csv"), cfg, root, "w", newline="", encoding="utf8") as f:
         w = csv.writer(f)
         w.writerow(["key", "left", "right", "diff", "status", "reason"])
         for r in res:
@@ -327,13 +325,15 @@ def main(argv=None):
     step = max(1, len(good) // sample_n) if sample_n else 0
     pick = bad[:cap] + (good[::step][:sample_n] if sample_n else [])
     masked_vals = set(rows_cfg.get("mask_columns", []))
+    rc = {"hash": hash_all, "n": hash_n, "mask_cols": masked_vals, "redact": rows_cfg.get("redact_reason_text")}
+    redact = cc.make_redactor(rc, salt, [r["key_parts"] for r in res]) if cc._redact_on(rc) else (lambda t, own_key="": t)
     flow_rows = []
     for r in pick:
         item = {"key": mask_key(r["key_parts"], rows_cfg, keys, salt) + ("" if len(vals) == 1 else "|" + r["col"]),
                 "left": mask_val(r["left"], r["col"], rows_cfg), "right": mask_val(r["right"], r["col"], rows_cfg),
                 "status": r["status"]}
         if r["reason"]:
-            item["reason"] = r["reason"]
+            item["reason"] = redact(r["reason"], r["key_parts"])      # no raw keys or amounts in text sent to Flow when hashing / masking
         if r["diff"] is not None and r["col"] not in masked_vals:
             item["diff"] = r["diff"]
         flow_rows.append(item)
@@ -362,7 +362,7 @@ def main(argv=None):
     if len(vals) == 1 and vals[0] not in masked_vals:
         payload["old_value"] = round(sum(num(r["left"]) or 0 for r in res if r["status"] != "missing_left"), 6)
         payload["new_value"] = round(sum(num(r["right"]) or 0 for r in res if r["status"] != "missing_right"), 6)
-    (vdir / (stem + ".flow.json")).write_text(json.dumps(payload, indent=2, default=str), encoding="utf8")
+    cc.safe_write_text(vdir / (stem + ".flow.json"), json.dumps(payload, indent=2, default=str), cfg, root)
 
     causes = {}
     for r in bad:
@@ -373,11 +373,11 @@ def main(argv=None):
               len(res), counts["match"], counts["mismatch"], counts["missing_left"], counts["missing_right"]),
           "- Tolerance %g; key %s; values %s" % (a.tolerance, ", ".join(keys), ", ".join(vals)),
           "- Left: %s | Right: %s" % (lmeta["ref"], rmeta["ref"])] + ["- Cause: %s x %d" % (k, v) for k, v in causes.items()]
-    (vdir / (stem + ".md")).write_text("\n".join(md) + "\n", encoding="utf8")
+    cc.safe_write_text(vdir / (stem + ".md"), "\n".join(md) + "\n", cfg, root)
 
     print("%s: %s | compared %d, matched %d, mismatched %d, missing_left %d, missing_right %d" % (
         stem, "MATCH" if matched else "NO MATCH", len(res), counts["match"], counts["mismatch"], counts["missing_left"], counts["missing_right"]))
-    print("Files: %s.{csv,flow.json,md} in %s" % (stem, vdir.relative_to(root)))
+    print("Files: %s.{csv,flow.json,md} in %s" % (stem, cc.portable_ref(vdir, cfg, root)))
     if a.print_payload:
         print(json.dumps(payload, indent=2, default=str))
     return 0 if matched else 1

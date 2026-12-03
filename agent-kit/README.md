@@ -20,9 +20,11 @@ agent-kit/
     .vscode/mcp.json                             same server in the editor-managed format (older VS Code)
     flow.project.json                            the one place that pins Flow URL, Flow process id/name, folder process, period
     gitignore.block                              managed block (appended to the client .gitignore): client data, spreadsheets, secrets
-    Automated Processes/                         data root (gitignored) with README stubs and an example period
+    Automated Processes/                         default data root (gitignored) with README stubs and an example period; setup can point the data root at an external folder instead (see *Data root*)
     src/ sql/ tests/verification/ docs/          code locations and the working log
     tools/profile_workbook.py                    workbook profiler (openpyxl, read-only)
+    tools/scaffold_period.py                     creates period folders and README stubs under the data root (the only agent-run writer outside output/validation)
+    tools/audit_data_root.py                     read-only audit of the data root (no code, no loose files, no unexpected folders)
     tests/verification/verify_template.py        compare two sides, write results + Flow payload (verify_ scripts)
     tools/checks/                                check_ library: check_common.py, check_accounting.py (14 accounting checks), check_mapping_coverage.py (stale-mapping check), check_template.py (runner to copy to src/<slug>/check_<slug>.py)
     docs/github-coding-agent-mcp.json            optional: paste into GitHub repo settings for the cloud agent
@@ -32,10 +34,47 @@ agent-kit/
 1. `flow.project.json` pins the Flow instance, the Flow process id and name (`flow.process_id` / `flow.process_name`; older files with `project_id` / `project_name` still work), the folder process and the period. `setup-client` writes it from values it has verified against Flow.
 2. `.mcp.json` / `.vscode/mcp.json` connect VS Code to Flow's MCP endpoint (`flowKb`). The bearer token comes from env var `FLOWKB_MCP_TOKEN`; it is never in a file.
 3. The agent starts by reading `flow.project.json`, checking it against `.mcp.json`, then calling `get_process` and refusing to write if the id or name differ (Phase 0). There is no client to choose in Flow: it is deployed for one client.
-4. The agent works through the folder structure `Automated Processes/<Process>/<YYYYMM>/reference|validation|input|output(+archive)`: `reference` is read-only, comparison results go to `validation`, outputs go to `output` with older copies in `output/archive`.
+4. The agent works through the folder structure `<data_root>/<Process>/<YYYYMM>/reference|validation|input|output(+archive)` (the data root is `Automated Processes/` in the repo by default, or an external folder; see *Data root and folder convention*): `reference` is read-only, comparison results go to `validation`, outputs go to `output` with older copies in `output/archive`.
 5. Scripts follow a naming convention: `process_` (pipelines that replicate or transform data), `check_` (permanent reconciliation checks, including the accounting and stale-mapping checks), `report_` (outputs and reports), `verify_` (parallel-run verification). The agent records each script as a `code` link on the node of the matching type (process, check, output / delivery, verification); Flow warns, without blocking, when a file name does not match its node type.
 6. For financial data the agent builds the accounting checks by default and a stale-mapping check for every lookup (see *Check library* below), each recorded as a check node with a run per period.
 7. The profiler gives it structure (no cell values); verification scripts compare the full data locally and produce a capped, masked payload that the agent records in Flow with `record_run`. Everything the agent writes arrives in Flow's review queue as `proposed`; people approve, sign off and archive.
+
+## Data root and folder convention
+Client data does not have to live in the repo. One **data root** holds everything, and the same structure applies to every process under it:
+
+```
+<data_root>/                       e.g. C:\Users\me\OneDrive - Org\Client Site\Automated Processes   (OneDrive-mapped SharePoint)
+  <Process Name>/                  one folder per Flow process (process.name in flow.project.json)
+    <YYYYMM>/                      one per reporting period
+      reference/                   original workbook + notes. READ-ONLY
+      input/                       monthly Excel inputs that cannot come from a database yet. READ-ONLY for agents
+      output/                      files the automation generates; only the latest copy of each
+        archive/                   every older copy (<name>_<YYYYMMDD-HHMMSS>.<ext>)
+      validation/                  verify_ and check_ results (unmasked CSV, capped and masked .flow.json, .md), workbook_profile.*
+```
+**A file's role is the folder it sits in.** There is no per-file configuration: `check_common.infer_role(path)` returns `reference`, `input`, `output`, `archive` or `validation` from the path, and `locate(path)` also returns the process and period. This is what keeps one SharePoint root usable for every process.
+
+**Where the root comes from (precedence: env > config > default).**
+| Order | Source | Notes |
+| --- | --- | --- |
+| 1 | env var `FLOWKB_DATA_ROOT` (primary) or `DATA_ROOT` (accepted alias; the primary wins if both are set) | per machine: the same repo runs against a different SharePoint mount without editing the config |
+| 2 | `paths.data_root` in `flow.project.json` | written by `setup-client` from `--data-root` / `-DataRoot` (or its prompt) |
+| 3 | `Automated Processes` under the repo root | the original behaviour; existing repos keep working unchanged |
+
+The value may be relative (resolved against the repo root) or absolute (used as is), and may use `~`, `$VAR`, `${VAR}` and `%VAR%` on every OS (an unset variable is an error, never a literal folder). Backslashes, spaces and `OneDrive - Org` style names are fine; setup JSON-escapes them. One shared resolver, `tools/checks/check_common.py` (`resolve_data_root`, `process_dir`, `validation_dir`), is used by the check_ runner, `verify_template.py`, `profile_workbook.py` and the scaffold skill.
+
+**Data specs** (`csv:`, `xlsx:`, `sql:` in `check_template.py` and `verify_template.py`) take relative paths (repo root, as before), absolute paths, `~` and env vars, and the placeholders `{data_root}`, `{process_dir}` (= `<data_root>/<process>/<period>`) and `{period}`, e.g. `csv:{process_dir}/input/gl_lines.csv`.
+
+**Safety.** An external root must already exist: a OneDrive or SharePoint folder that is not synced stops the script with a clear message instead of creating a stray tree. Unmasked validation results always land under the data root, so with an external root nothing row-level ever lands in a repo folder. Flow never receives a local absolute path: runs record a portable reference (`<data_root>/Process/202611/input/gl.csv`, or the repo-relative path for an in-repo root). Setup adds the `Automated Processes/**` rule to `.gitignore` only when the root is inside the repo (it writes a path-free comment otherwise) and warns about an absolute path that points inside the repo. A `.xlsx`/`.csv` etc. rule stays in the block either way.
+**Who writes where (the "never write to the data root" rule).** The agent never creates, edits, moves or deletes files under the data root itself. `reference/` and `input/` are read-only to the agent and to every script; files get there from people. Scripts write only to `output/`, `output/archive/` and `validation/`, plus `<process>/_history/` (the stale-mapping key history `<check>__keys.json`, local and never sent to Flow; kits before this change kept it at `<process>/<check>__keys.json`, which is still read when the new file does not exist). Code, SQL and notes live in the repo. The one exception is `/scaffold-period`, which runs `tools/scaffold_period.py` to create period folders and README stubs (built into the script, so it works for the first period of an external root). The rule is in the agent file, the copilot-instructions and the skills, and enforced in code: `check_common.guard_write` / `safe_open` / `safe_write_text` / `safe_mkdir` refuse any other place under the data root and any code file (`.py .sql .ps1 .sh ...`); `check_common` (results), `check_template`, `verify_template`, `profile_workbook` and `scaffold_period` all write through them. `tools/audit_data_root.py` is a read-only audit (code files, loose files, unexpected folders); the agent runs it before hand-off.
+
+**Reason text sent to Flow.** When `row_results.hash_row_keys` or `mask_columns` is on, the reason text, notes and summary in a `.flow.json` have raw keys and amounts replaced (keys become the same hash as in the key column, amounts become `***`; the built-in checks word their reasons without the key). Set `row_results.redact_reason_text` to `true` or `false` to force it either way (default `null` = follow hashing / masking). The local `.csv` and `.md` in `validation/` keep full detail. The numeric left / right values of a row are row data and follow the existing masking, unchanged.
+
+**Table bounds for `xlsx:` specs.** `xlsx:<path>#<sheet>!<bounds>`: `4` (header row, to the end), `4:blank` (stop at the first blank row, so a control block under the table is not read), `4:20` (last row), `A4:E8` (a range), `table:Name` (an Excel table) or `name:Name` (a defined name). Default unchanged: header on row 1, to the end of the sheet.
+
+**Setup and a missing external root.** `setup-client` will not create a missing external data root silently (an unsynced OneDrive folder would become a stray local copy that never syncs): it warns and stops unless `--create-data-root` / `-CreateDataRoot` is given or you type `yes` at the prompt.
+
+**Note:** `flow.project.json` may now hold a local path (`paths.data_root`), the one machine-specific value in the file. If the file is committed, prefer a variable (`%OneDrive%\Site\Automated Processes`, `$OneDrive/...`) or leave `paths.data_root` at its default and set `FLOWKB_DATA_ROOT` on each machine. No other tracked file receives a data path, SharePoint site or client name.
 
 ## Flow MCP tools (real, read from `mcp_server.py` on branch `feature/source-migration`, 84 tools)
 Tool names below are **real**, not placeholders. The agent is allowed 44 of them (allowlist in the agent's `tools:` and in `.mcp.json`; keep both in sync).
@@ -118,3 +157,10 @@ The agent builds all of the accounting checks the data supports by default whene
 - `setup-client.sh` against a throw-away Flow (80 tools): the installed `.mcp.json` and the agent's `tools:` list carry the same 41 tools (the five new ones are `list_systems`, `create_system`, `update_system`, `connect_systems`, `link_sources_to_systems`) and every name exists in the server's tool list; a re-run changes nothing. `python agent-kit/selftest/test_check_library.py`: 19 tests still pass.
 - Through MCP as `copilot-excel-decomposer`: `create_system` (flagged *added by agent*, `feeds_from`), a loop refused, `connect_systems`, `create_source` with `systems`, `provided_by` and `extract_method`, `link_sources_to_systems`, and `replace_source` with `via_system` keeping the lineage back to the original system. The withheld cross-process reads (`system_rollup`, `get_system`) are people-only on purpose.
 - **Not tested:** the agent's new Phase 1 / Phase 3 wording in a live Copilot session, and `setup-client.ps1` (unchanged by this release).
+
+## Tested, external data root (3 Dec 2026)
+- `python agent-kit/selftest/test_check_library.py`: 19 earlier tests plus new ones for the data root: relative default unchanged, absolute external root in a temporary folder outside the repo (check_ runner and `verify_template.py` write `validation/` there, nothing under the repo), env var beats config (and `DATA_ROOT` alias, primary wins), a path with spaces, role and process/period inference, `{data_root}` / `{process_dir}` placeholders and absolute specs, an unset variable and a missing external root refused, Windows-style paths refused on a non-Windows machine, only portable references in the Flow payload, `profile_workbook.py` writing to `<data_root>/<process>/<period>/validation`, and `setup-client.sh` end to end into a temporary repo with an absolute `--data-root` non-interactively (also with a space and a backslash-escaped JSON value, re-run idempotent, gitignore rule absent for an external root and present and rewritten for an in-repo custom root).
+- `setup-client.ps1` was run with PowerShell 7 on Linux (`-SkipVerify`, `-NonInteractive`, absolute and relative `-DataRoot`) and parse-checked. **Not tested:** Windows PowerShell 5.1, real `C:\...` OneDrive paths, and a live Copilot session using the new scaffold wording.
+
+## Tested, fixes after the end-to-end mock run (3 Dec 2026)
+- `python agent-kit/selftest/test_check_library.py`: 58 tests (34 before): reason-text redaction (stale-mapping, duplicate-journal, completeness, intercompany and a custom reason; hashing, masking only, default unchanged, forced on / off; the local CSV keeps detail), history file at `_history/` with the old location still read, the write guard (allowed and refused places, code files, scaffold exception, profiler `--out` into `reference/`), `scaffold_period.py` on an external root with no example folder, `audit_data_root.py`, xlsx table bounds (blank row, end row, range, Excel table, named range), the agent / skill / instruction text, and setup refusing a missing external root without `--create-data-root`.

@@ -18,7 +18,7 @@ import threading
 import uuid
 
 APP_NAME = "Flow KB"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.4.2"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")          # local SQLite database lives here
 DB_PATH = os.environ.get("FLOWKB_DB") or os.path.join(DATA_DIR, "flowkb.db")
@@ -234,7 +234,7 @@ NODE_TYPES = {
             {"key": "database", "label": "Database / dataset", "placeholder": "e.g. finance_mart"},
             {"key": "table_name", "label": "Table / view", "placeholder": "e.g. vw_claims_paid"},
             {"key": "sql", "label": "SQL query", "kind": "code", "placeholder": "SELECT ... FROM ... WHERE period = @period"},
-            {"key": "file_path", "label": "File path / URL (Excel and file inputs)", "placeholder": "e.g. Automated Processes/<process>/<YYYYMM>/input/extract.xlsx"},
+            {"key": "file_path", "label": "File path / URL (Excel and file inputs)", "placeholder": "e.g. <data_root>/<process>/<YYYYMM>/input/extract.xlsx"},
             {"key": "sheet", "label": "Sheet / range", "placeholder": "e.g. Claims!A1:H5000"},
         ],
     },
@@ -2596,8 +2596,7 @@ def h_schema(conn, g, q, b):
             "source_fields": SOURCE_FIELDS, "node_editable_columns": NODE_EDITABLE_COLS,
             "link_kinds": LINK_KINDS, "link_kind_labels": LINK_KIND_LABELS, "row_statuses": ROW_STATUSES,
             "db_platforms": DB_PLATFORMS, "credentials_policy": CREDENTIALS_MSG,
-            "max_run_rows": max_run_rows(), "maskable_fields": MASKABLE_FIELDS, "mask_text": MASK_TEXT,
-            "db_path": os.path.relpath(DB_PATH, APP_DIR)}
+            "max_run_rows": max_run_rows(), "maskable_fields": MASKABLE_FIELDS, "mask_text": MASK_TEXT}   # no server file paths (the database location) here
 
 
 def h_health(conn, g, q, b):

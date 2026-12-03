@@ -79,7 +79,9 @@ def mapping_coverage(data_rows, mapping_rows, data_key_col, mapping_key_col, amo
         if k not in entries:
             why = "no mapping entry for %s (%d row%s%s)" % (label, cnt[k], "" if cnt[k] == 1 else "s",
                                                            ", amount %s" % fmt(round(amt[k], 6)) if amount_col else "")
-            res.add(label, left, None, status="missing_right", reason=why + ("; new since %s" % prior if new else ""))
+            safe = "no mapping entry (%d row%s)" % (cnt[k], "" if cnt[k] == 1 else "s")
+            res.add(label, left, None, status="missing_right", reason=why + ("; new since %s" % prior if new else ""),
+                    safe_reason=safe + ("; new since %s" % prior if new else ""))
         elif len(entries[k]) > 1:
             res.add(label, left, " / ".join(sorted(entries[k]))[:80], status="mismatch",
                     reason="ambiguous: mapped to %d different values" % len(entries[k]))

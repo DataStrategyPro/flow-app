@@ -1,5 +1,5 @@
 {
-  "$comment": "Single source of truth for WHICH Flow KB instance and which Flow process this repo works on. Written by agent-kit/setup-client.(sh|ps1). The agent reads this on startup, verifies it against Flow, and refuses to write on any mismatch. Older files use project_id / project_name instead of process_id / process_name and still work. Never put tokens here.",
+  "$comment": "Single source of truth for WHICH Flow KB instance and which Flow process this repo works on. Written by agent-kit/setup-client.(sh|ps1). The agent reads this on startup, verifies it against Flow, and refuses to write on any mismatch. Older files use project_id / project_name instead of process_id / process_name and still work. Never put tokens here. paths.data_root is where client data lives: \"Automated Processes\" (inside the repo, gitignored) or an external folder such as a OneDrive-mapped SharePoint root. It may hold a LOCAL path (the one thing in this file that is machine-specific): prefer a variable (\"%OneDrive%/Site/Automated Processes\" or \"$OneDrive/...\") or leave it and set env var FLOWKB_DATA_ROOT (or DATA_ROOT) on each machine. Precedence: env var > this value > \"Automated Processes\". Layout under it: <data_root>/<process>/<YYYYMM>/{reference,input,output,output/archive,validation}.",
   "flow": {
     "base_url": "__FLOW_MCP_URL__",
     "mcp_server_name": "flowKb",
@@ -15,7 +15,7 @@
     "first_period": "__PERIOD__"
   },
   "paths": {
-    "data_root": "Automated Processes",
+    "data_root": "__DATA_ROOT__",
     "code": "src/{slug}",
     "sql": "sql/{slug}",
     "check_library": "tools/checks",
@@ -39,7 +39,8 @@
     "key_hash_salt_env_var": "ROW_HASH_SALT",
     "key_hash_length": 12,
     "mask_columns": [],
-    "mask_text_values": true
+    "mask_text_values": true,
+    "redact_reason_text": null
   },
   "verification": {
     "tolerance": 0.005,
