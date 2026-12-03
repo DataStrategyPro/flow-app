@@ -108,6 +108,8 @@ A schema 1 database (from before the source-migration release) is upgraded in pl
 
 Requires Python 3.10+.
 
+On macOS or Linux:
+
 ```bash
 ./start-local.sh
 ```
@@ -119,6 +121,24 @@ Or on another port:
 ```
 
 (`-p 8080` and `--port=8080` also work. If you don't pass a port, it uses `FLOWKB_PORT` when that is set, otherwise 5001.)
+
+On Windows, from this folder in PowerShell:
+
+```powershell
+.\start-local.ps1
+.\start-local.ps1 -Port 8080
+.\start-local.ps1 -Port 8080 -Background
+```
+
+(`-p 8080` also works. If you don't pass a port, it uses `FLOWKB_PORT` when that is set, otherwise 5001.) `-Background` starts the app in a separate process, writes logs to your temp folder, and prints the PID. Stop a background instance with `.\stop-local.ps1` (see below).
+
+If PowerShell refuses to run the script, use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-local.ps1
+```
+
+or, if you downloaded the file, unblock it once with `Unblock-File .\start-local.ps1`.
 
 Or by hand: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, then `python main.py`.
 Open **http://127.0.0.1:5001** (or the port you chose). Setting `FLOWKB_HOST=0.0.0.0` (or any non-loopback address) makes it refuse to start, by design.
@@ -396,7 +416,8 @@ Tools (80; the `*_process*` names are aliases of the `*_project*` ones and take 
 | `tests/test_maturity.py` | schema-6 migration, backfill, API, MCP and kit-allowlist tests (`python tests/test_maturity.py`) |
 | `requirements.txt` | `python-fasthtml`, `mcp` |
 | `sample_data.py` | generic, made-up multi-process sample data for a fresh database |
-| `start-local.sh` | creates the venv, installs requirements and starts the app (`--port` / `-p` to choose the port, default 5001 or `FLOWKB_PORT`) |
+| `start-local.sh` | macOS/Linux: creates the venv, installs requirements and starts the app (`--port` / `-p` to choose the port, default 5001 or `FLOWKB_PORT`) |
+| `start-local.ps1` | Windows: same as `start-local.sh`, with `-Port` / `-p` and an optional `-Background` mode that writes logs to your temp folder |
 | `stop-local.ps1` | Windows: stops the Flow KB `python main.py` process listening on port 5001 (or `FLOWKB_PORT` / `-Port`), with an optional `-Force` hard kill |
 | `.gitignore` | excludes `data/`, env files, databases and the venv |
 | `data/` | created at runtime: `flowkb.db`, pre-upgrade backups and `mcp-token` (never commit it) |
