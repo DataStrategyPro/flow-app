@@ -220,6 +220,7 @@ def compute_source_usage(conn, L=None):
         groups.setdefault(gid, []).append(r)
     out = []
     SG = core.load_system_graph(conn)
+    FB = core.feeds_by_source(conn)
     for gid, members in groups.items():
         cid = int(gid[1:]) if gid.startswith("c") else None
         procs, outs, chks, down, kinds = {}, set(), set(), set(), []
@@ -287,6 +288,14 @@ def compute_source_usage(conn, L=None):
         d["systems"] = [{"id": i, "name": SG["systems"][i]["name"], "kind": SG["systems"][i]["kind"],
                          "color": SG["systems"][i]["color"]} for i in direct]
         d["lineage_ids"] = sorted(core.system_ancestors(SG, direct))
+        fed, seenp = [], set()          # schema 7: upstream processes of any copy of this input
+        for r in members:
+            for f in FB.get(r["s"]["id"], []):
+                if (f["process_id"], f["node_id"]) not in seenp:
+                    seenp.add((f["process_id"], f["node_id"]))
+                    fed.append(core._feed_view(f))
+        d["fed_by"] = fed
+        d["origin_resolved"] = bool(direct or fed)
         teams = {}
         pool = [r for r in members if r["s"]["source_kind"] in core.OPEN_SOURCE_KINDS] or members   # who supplies the sheet, not the DB view
         for r in pool:
@@ -477,6 +486,8 @@ def h_overview(conn, g, q, b):
     for x in srcs:
         x["system_ids"] = [t["id"] for t in x["systems"]]
     return {"processes": procs, "sources": srcs, "links": links, "systems": systems, "system_edges": sedges,
+            "process_links": [{"from_process_id": l["from_process_id"], "to_process_id": l["to_process_id"], "inputs": len(l["feeds"])}
+                              for l in core.process_links(conn)],
             "summary": {"processes": len(procs), "sources": len(srcs), "shared_sources": sum(1 for x in srcs if x["shared"]),
                         "maturity": core.maturity_counts([{"maturity": m["maturity"], "maturity_active": m["maturity_active"]}
                                                           for x in groups for m in x["members"]]),

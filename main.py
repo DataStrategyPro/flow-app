@@ -43,6 +43,7 @@ import flowkb_core as core  # noqa: E402
 import flowkb_insights as ins  # noqa: E402
 import flowkb_systems as sysm  # noqa: E402
 import flowkb_maturity as mat  # noqa: E402
+import flowkb_chain as chain  # noqa: E402
 
 core.init_db()   # creates data/flowkb.db and seeds the example project on first run
 
@@ -129,6 +130,7 @@ EDGE_SVG = NotStr("""<svg id="edges" xmlns="http://www.w3.org/2000/svg"><defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
 <marker id="arrowV" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
 <marker id="arrowSys" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
+<marker id="arrowProc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
 <marker id="arrowSel" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9"/></marker>
 </defs><g id="edgeLayer" transform="translate(10000,10000)"></g><path id="tempEdge" d="" transform="translate(10000,10000)"/></svg>""")
 
@@ -154,7 +156,8 @@ def toolbar():
             add("human_validation", "Human", "Add a human validation step (a person or team who reviews the output)"),
             add("delivery", "Delivery", "Add a delivery: who receives the outputs when they run"),
             cls="group add"),
-        Div(Button("Overview", id="btnOverview", title="Every process as one node, with the data inputs that feed it"),
+        Div(Button("Chain", id="btnChain", title="Process chain: collapse every process into one node to see which process feeds which; click a process to expand it"),
+            Button("Overview", id="btnOverview", title="Every process as one node, with the data inputs that feed it"),
             Button("Inputs", id="btnInputs", title="Which data inputs feed which processes: the most useful data sources"),
             Button("Systems", id="btnSystems", title="Upstream systems (SAP, TM1, Cognos, a data warehouse): what feeds what, and how many sheets come from each"),
             Button("Mappings", id="btnMappings", title="Reusable, labelled mappings shared between processes"),
@@ -202,7 +205,7 @@ def get():
                          Span("100%", cls="zoom", id="zoomLabel"), id="legend"),
                      Div(id="phaseStrip"), Div(id="retiredCard", hidden=True),
                      id="canvas", tabindex="0"),
-                 Div(id="sourcesPane", hidden=True), Div(id="overview", hidden=True), id="centre"),
+                 Div(id="sourcesPane", hidden=True), Div(id="overview", hidden=True), Div(id="chain", hidden=True), id="centre"),
                  Aside(id="panel")),
             Div(Div(id="modal", role="dialog", aria_modal="true"), id="modalBackdrop", hidden=True),
             Div(id="toast", hidden=True),
@@ -285,6 +288,7 @@ for _path, _method, _fn in [
     ("/api/sources/{sid:int}", "delete", core.h_delete_source),
     ("/api/sources/{sid:int}/replace", "post", core.h_replace_source),
     ("/api/sources/{sid:int}/eliminate", "post", core.h_eliminate_source),
+    ("/api/sources/{sid:int}/fed-by", "post", core.h_link_process_feed),       # schema 7: fed by another process
     ("/api/sources/{sid:int}/maturity", "get", mat.h_get_maturity),
     ("/api/sources/{sid:int}/maturity", "patch", mat.h_set_maturity),
     ("/api/sources/{sid:int}/maturity", "put", mat.h_set_maturity),
@@ -328,6 +332,9 @@ for _path, _method, _fn in [
     ("/api/source-usage/unlink", "post", ins.h_unlink_source_match),
     ("/api/source-groups/{cid:int}", "patch", ins.h_update_source_group),
     ("/api/overview", "get", ins.h_overview),
+    # cross-process lineage (schema 7): inputs fed by another process, and the process chain derived from them
+    ("/api/process-chain", "get", chain.h_process_chain),
+    ("/api/process-feeds", "post", core.h_link_process_feed),
     # upstream systems (schema 5): shared nodes the inputs come from, feeds between them, bulk link, rollup by system
     ("/api/systems", "get", sysm.h_list_systems),
     ("/api/systems", "post", sysm.h_create_system),

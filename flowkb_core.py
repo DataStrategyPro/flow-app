@@ -18,7 +18,7 @@ import threading
 import uuid
 
 APP_NAME = "Flow KB"
-APP_VERSION = "3.4.3"
+APP_VERSION = "3.5.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")          # local SQLite database lives here
 DB_PATH = os.environ.get("FLOWKB_DB") or os.path.join(DATA_DIR, "flowkb.db")
@@ -359,7 +359,7 @@ KEY_COLUMNS = ["source_system", "owner", "format", "refresh", "performed_by", "t
 # --------------------------------------------------------------------------
 # SQLite schema (version 2)
 # --------------------------------------------------------------------------
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 V1_NODE_COLS = ["id", "project_id", "type", "title", "x", "y", "data"] + KEY_COLUMNS + ["created_at", "updated_at"]
 # Relationship columns on nodes (point at another node, or at a source row)
 NODE_REF_COLS = ["source_id", "replaces_node_id", "verifies_node_id", "compares_node_id", "against_node_id",
@@ -529,6 +529,19 @@ CREATE TABLE IF NOT EXISTS source_maturity_history (
     changed_at  TEXT NOT NULL
 );
 %(nodes)s
+-- Schema 7: cross-process lineage. An input (source) is fed by another process: by one of its output (or step) nodes, or by the
+-- process in general (from_node_id NULL). One row per upstream process per input.
+CREATE TABLE IF NOT EXISTS source_feeds (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id        INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    from_project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    from_node_id     TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    note             TEXT,
+    created_by       TEXT NOT NULL DEFAULT 'user',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (source_id, from_project_id)
+);
 CREATE TABLE IF NOT EXISTS edges (
     id          TEXT PRIMARY KEY,
     project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -637,6 +650,8 @@ CREATE INDEX IF NOT EXISTS idx_mapuses_project ON mapping_uses(project_id);
 CREATE INDEX IF NOT EXISTS idx_origins_system ON source_origins(system_id);
 CREATE INDEX IF NOT EXISTS idx_sysedges_to ON system_edges(to_id);
 CREATE INDEX IF NOT EXISTS idx_maturity_hist_source ON source_maturity_history(source_id, id);
+CREATE INDEX IF NOT EXISTS idx_feeds_from ON source_feeds(from_project_id);
+CREATE INDEX IF NOT EXISTS idx_feeds_node ON source_feeds(from_node_id);
 
 -- Rule: only verification nodes are signed off / archived; only input nodes are superseded.
 CREATE TRIGGER IF NOT EXISTS trg_nodes_lifecycle_ins BEFORE INSERT ON nodes
@@ -698,6 +713,11 @@ VIEWS = [
                          "s.extract_method, y.id AS system_id, y.name AS system, y.kind AS system_kind, y.owning_team AS system_team "
                          "FROM source_origins o JOIN sources s ON s.id = o.source_id JOIN projects p ON p.id = s.project_id "
                          "JOIN systems y ON y.id = o.system_id"),
+    ("v_process_feeds", "SELECT fp.name AS from_process, f.from_project_id, fn.title AS from_node, f.from_node_id, "
+                        "tp.name AS to_process, s.project_id AS to_project_id, s.id AS source_id, s.name AS source, f.note, "
+                        "f.created_by, f.created_at FROM source_feeds f JOIN sources s ON s.id = f.source_id "
+                        "JOIN projects tp ON tp.id = s.project_id JOIN projects fp ON fp.id = f.from_project_id "
+                        "LEFT JOIN nodes fn ON fn.id = f.from_node_id"),
     ("v_maturity_history", "SELECT p.name AS project, s.id AS source_id, s.name AS source, h.id, h.from_stage, h.to_stage, h.note, "
                            "h.changed_by, h.changed_at, h.location FROM source_maturity_history h JOIN sources s ON s.id = h.source_id "
                            "JOIN projects p ON p.id = s.project_id"),
@@ -1059,10 +1079,12 @@ def load_extras(conn, pid):
     "Sources, delivery recipients, check runs and lifecycle events of one project (for export / copy)."
     sources = [row_dict(r) for r in conn.execute("SELECT * FROM sources WHERE project_id=? ORDER BY id", (pid,))]
     SG = load_system_graph(conn)
+    FB = feeds_by_source(conn, pid)
     for s in sources:      # system names (not ids) so a copy or an import into another site finds the same systems
         s["systems"] = [SG["systems"][i]["name"] for i in SG["links"].get(s["id"], [])]
         ms = SG["systems"].get(s.get("maturity_system_id"))
         s["maturity_system"] = ms["name"] if ms else None
+        s["fed_by"] = [_feed_view(f) for f in FB.get(s["id"], [])]      # schema 7: upstream processes (by id and name)
         s["maturity_history"] = [dict(row_dict(h), location=loads(h["location"], None)) for h in conn.execute(
             "SELECT from_stage, to_stage, note, location, changed_by, changed_at FROM source_maturity_history "
             "WHERE source_id = ? ORDER BY id", (s["id"],))]
@@ -1771,7 +1793,7 @@ def _clean_scalar_fields(ntype, n):
 
 
 def copy_graph(conn, nodes, edges, dst_pid, mode="full", dx=0, dy=0, sources=None, recipients=None, runs=None,
-               links=None, run_rows=None, settings=None):
+               links=None, run_rows=None, settings=None, pending_feeds=None):
     """Copy nodes/edges (dicts) into dst project with fresh ids. mode: full | structure.
     Sources, delivery recipients and check runs are copied too when given (runs for imports and full copies)."""
     srcmap = {}
@@ -1792,6 +1814,11 @@ def copy_graph(conn, nodes, edges, dst_pid, mode="full", dx=0, dy=0, sources=Non
                 link_source_systems(conn, srcmap[s["id"]], list(s["systems"]), actor="import", mode="add", create_missing=True)
             except ApiError:
                 pass
+        if s.get("fed_by"):          # schema 7: the upstream processes (resolved now, or by the caller once every process exists)
+            if pending_feeds is not None:
+                pending_feeds.append((srcmap[s["id"]], s["fed_by"]))
+            else:
+                relink_feeds(conn, [(srcmap[s["id"]], s["fed_by"])])
     idmap, types = {}, {}
     for n in nodes:
         t = norm_type(n.get("type"))
@@ -2204,6 +2231,194 @@ def link_source_systems(conn, sid, names_or_ids, actor="user", mode="add", creat
             conn.execute("INSERT OR IGNORE INTO source_origins(source_id, system_id, created_by, created_at) VALUES (?,?,?,?)",
                          (sid, i, actor, ts))
     return [r[0] for r in conn.execute("SELECT system_id FROM source_origins WHERE source_id = ? ORDER BY created_at, system_id", (sid,))]
+
+
+# --------------------------------------------------------------------------
+# Cross-process lineage (schema 7): an input fed by another process's output
+# --------------------------------------------------------------------------
+FEED_NODE_TYPES = ("output", "process")      # what an upstream node may be: an output, or an intermediate step / sheet
+
+
+def load_feeds(conn, where="", args=()):
+    "Rows of source_feeds with names: [{source_id, to_project_id, from_project_id, from_project_name, from_node_id, ...}]."
+    sql = ("SELECT f.*, s.project_id AS to_project_id, s.name AS source_name, fp.name AS from_project_name, "
+           "fn.title AS from_node_title, fn.type AS from_node_type, fn.status AS from_node_status "
+           "FROM source_feeds f JOIN sources s ON s.id = f.source_id JOIN projects fp ON fp.id = f.from_project_id "
+           "LEFT JOIN nodes fn ON fn.id = f.from_node_id %s ORDER BY f.source_id, f.created_at, f.id" % where)
+    return [{"source_id": r["source_id"], "to_project_id": r["to_project_id"], "source_name": r["source_name"],
+             "from_project_id": r["from_project_id"], "process_id": r["from_project_id"], "process_name": r["from_project_name"],
+             "node_id": r["from_node_id"], "node_title": r["from_node_title"], "node_type": r["from_node_type"],
+             "note": r["note"], "created_by": r["created_by"], "created_at": r["created_at"]}
+            for r in conn.execute(sql, args)]
+
+
+def feeds_by_source(conn, pid=None):
+    "{source_id: [feed, ...]} for one process (pid) or the whole site."
+    out = {}
+    rows = load_feeds(conn, "WHERE s.project_id = ?", (pid,)) if pid is not None else load_feeds(conn)
+    for f in rows:
+        out.setdefault(f["source_id"], []).append(f)
+    return out
+
+
+def _feed_view(f):
+    return {k: f[k] for k in ("process_id", "process_name", "node_id", "node_title", "node_type", "note", "created_by")}
+
+
+def _process_ref(conn, ref):
+    "A process by id or exact name (case-insensitive). Returns the row or raises 400."
+    r = None
+    if isinstance(ref, int) or (isinstance(ref, str) and ref.strip().isdigit()):
+        r = conn.execute("SELECT * FROM projects WHERE id = ?", (int(ref),)).fetchone()
+    elif isinstance(ref, str) and ref.strip():
+        rows = conn.execute("SELECT * FROM projects WHERE name = ? COLLATE NOCASE", (ref.strip(),)).fetchall()
+        if len(rows) > 1:
+            raise ApiError(400, "More than one process is called %r: use its id (list_processes)" % ref)
+        r = rows[0] if rows else None
+    if not r:
+        raise ApiError(400, "Unknown process %r. Use list_processes for the ids." % (ref,))
+    return r
+
+
+def _feed_items(v):
+    """Normalise what an API caller sends as the upstream of an input into [{process, node, note}]. Accepts a list (or one) of:
+    a process id or name; a dict {process_id | process | from_process_id, node_id | from_node_id | output_id, note}."""
+    if v in (None, "", []):
+        return []
+    items = v if isinstance(v, list) else [v]
+    out = []
+    for it in items:
+        if isinstance(it, dict):
+            proc = next((it[k] for k in ("process_id", "from_process_id", "project_id", "process", "process_name") if it.get(k) not in (None, "")), None)
+            node = next((it[k] for k in ("node_id", "from_node_id", "output_id", "output_node_id") if it.get(k) not in (None, "")), None)
+            out.append({"process": proc, "node": node, "note": _opt_str(it.get("note"))})
+        elif it not in (None, ""):
+            out.append({"process": it, "node": None, "note": None})
+    return out
+
+
+def resolve_feed(conn, s, proc=None, node=None):
+    """Check one upstream for source row `s`: returns (from_project_id, from_node_id). The node, when given, must be an output or a
+    step of the upstream process; the process can be left out when the node is given. A process cannot feed itself."""
+    nrow = None
+    if node not in (None, ""):
+        nrow = conn.execute("SELECT id, project_id, type, title FROM nodes WHERE id = ?", (str(node),)).fetchone()
+        if not nrow:
+            raise ApiError(400, "from_node_id: node %s not found" % node)
+        if nrow["type"] not in FEED_NODE_TYPES:
+            raise ApiError(400, "from_node_id must be an output (or a step) of the upstream process, not a %s" % nrow["type"])
+    if proc in (None, ""):
+        if not nrow:
+            raise ApiError(400, "Say which process feeds the input: from_process_id (and optionally from_node_id)")
+        prow = conn.execute("SELECT * FROM projects WHERE id = ?", (nrow["project_id"],)).fetchone()
+    else:
+        prow = _process_ref(conn, proc)
+    if nrow and nrow["project_id"] != prow["id"]:
+        raise ApiError(400, "from_node_id %s is not a node of process %s" % (node, prow["id"]))
+    if prow["id"] == s["project_id"]:
+        raise ApiError(400, "An input cannot be fed by its own process; connect the nodes with an edge instead")
+    return prow["id"], (nrow["id"] if nrow else None)
+
+
+def link_source_process(conn, s, proc=None, node=None, note=None, actor="user", mode="add"):
+    """Record (mode add, the default), drop (remove) or set as the only one (replace) the process feeding input source `s`.
+    Adding again for the same upstream process updates its node / note. Returns the source's feeds."""
+    ts = now()
+    if mode == "replace":
+        conn.execute("DELETE FROM source_feeds WHERE source_id = ?", (s["id"],))
+        if proc in (None, "") and node in (None, ""):
+            return [_feed_view(f) for f in load_feeds(conn, "WHERE f.source_id = ?", (s["id"],))]
+    fp, fn = resolve_feed(conn, s, proc, node)
+    if mode == "remove":
+        conn.execute("DELETE FROM source_feeds WHERE source_id = ? AND from_project_id = ?", (s["id"], fp))
+    else:
+        cur = conn.execute("SELECT id FROM source_feeds WHERE source_id = ? AND from_project_id = ?", (s["id"], fp)).fetchone()
+        if cur:
+            conn.execute("UPDATE source_feeds SET from_node_id = COALESCE(?, from_node_id), note = COALESCE(?, note), updated_at = ? "
+                         "WHERE id = ?", (fn, note, ts, cur["id"]))
+        else:
+            conn.execute("INSERT INTO source_feeds(source_id, from_project_id, from_node_id, note, created_by, created_at, updated_at) "
+                         "VALUES (?,?,?,?,?,?,?)", (s["id"], fp, fn, note, actor, ts, ts))
+    return [_feed_view(f) for f in load_feeds(conn, "WHERE f.source_id = ?", (s["id"],))]
+
+
+def set_source_feeds(conn, s, value, actor="user"):
+    "Replace the upstream processes of input source `s` with `value` (see _feed_items). Validates everything before changing."
+    items = _feed_items(value)
+    checked, seen = [], set()
+    for it in items:
+        fp, fn = resolve_feed(conn, s, it["process"], it["node"])
+        if fp in seen:
+            raise ApiError(400, "Process %s is listed twice for this input" % fp)
+        seen.add(fp)
+        checked.append((fp, fn, it["note"]))
+    before = [(f["process_id"], f["node_id"]) for f in load_feeds(conn, "WHERE f.source_id = ?", (s["id"],))]
+    conn.execute("DELETE FROM source_feeds WHERE source_id = ?", (s["id"],))
+    ts = now()
+    for fp, fn, note in checked:
+        conn.execute("INSERT INTO source_feeds(source_id, from_project_id, from_node_id, note, created_by, created_at, updated_at) "
+                     "VALUES (?,?,?,?,?,?,?)", (s["id"], fp, fn, note, actor, ts, ts))
+    after = [(fp, fn) for fp, fn, _n in checked]
+    return before != after
+
+
+def _feeds_event(conn, s, actor):
+    fs = load_feeds(conn, "WHERE f.source_id = ?", (s["id"],))
+    log_event(conn, s["project_id"], "source_feeds_changed", actor, source_id=s["id"],
+              detail={"name": s["name"], "fed_by": [{"process": f["process_name"], "node": f["node_title"]} for f in fs]})
+
+
+def relink_feeds(conn, pending, id_map=None):
+    """After a copy or import: pending = [(new_source_id, [exported feed dicts])]. Each upstream is found by the old process id in
+    id_map (a backup import), else by the same id when that process still has the same name (a copy on this site), else by a
+    unique process name; its node by id, else by title. Upstreams that cannot be found are skipped. Returns the number linked."""
+    n = 0
+    for sid, feeds in pending:
+        s = conn.execute("SELECT * FROM sources WHERE id = ?", (sid,)).fetchone()
+        if not s:
+            continue
+        for f in feeds or []:
+            if not isinstance(f, dict):
+                continue
+            pid, old = None, f.get("process_id")
+            if id_map and old in id_map:
+                pid = id_map[old]
+            if pid is None and old is not None:
+                r = conn.execute("SELECT id, name FROM projects WHERE id = ?", (old,)).fetchone()
+                if r and (not f.get("process_name") or r["name"] == f.get("process_name")):
+                    pid = r["id"]
+            if pid is None and f.get("process_name"):
+                rows = conn.execute("SELECT id FROM projects WHERE name = ?", (f["process_name"],)).fetchall()
+                pid = rows[0]["id"] if len(rows) == 1 else None
+            if pid is None or pid == s["project_id"]:
+                continue
+            nid = None
+            if f.get("node_id"):
+                r = conn.execute("SELECT id FROM nodes WHERE id = ? AND project_id = ?", (f["node_id"], pid)).fetchone()
+                nid = r["id"] if r else None
+            if nid is None and f.get("node_title"):
+                r = conn.execute("SELECT id FROM nodes WHERE project_id = ? AND title = ? AND type IN (%s) ORDER BY created_at LIMIT 1"
+                                 % _sql_list(FEED_NODE_TYPES), (pid, f["node_title"])).fetchone()
+                nid = r["id"] if r else None
+            ts = now()
+            conn.execute("INSERT OR IGNORE INTO source_feeds(source_id, from_project_id, from_node_id, note, created_by, created_at, "
+                         "updated_at) VALUES (?,?,?,?,?,?,?)", (sid, pid, nid, f.get("note"), "import", ts, ts))
+            n += 1
+    return n
+
+
+def process_links(conn):
+    """Process-to-process dependencies derived from source_feeds: [{from_process_id, to_process_id, feeds: [...]}], one per pair."""
+    pairs = {}
+    nodes_of = {}
+    for r in conn.execute("SELECT id, source_id, status FROM nodes WHERE type = 'input' AND source_id IS NOT NULL"):
+        nodes_of.setdefault(r["source_id"], []).append(r["id"])
+    for f in load_feeds(conn):
+        k = (f["from_project_id"], f["to_project_id"])
+        d = pairs.setdefault(k, {"from_process_id": k[0], "to_process_id": k[1], "feeds": []})
+        d["feeds"].append({"source_id": f["source_id"], "source_name": f["source_name"], "input_node_ids": nodes_of.get(f["source_id"], []),
+                           "from_node_id": f["node_id"], "from_node_title": f["node_title"], "note": f["note"]})
+    return list(pairs.values())
 
 
 def topo_order(nodes, edges):
@@ -2664,8 +2879,15 @@ def h_get_project(conn, g, q, b):
     p["nodes"], p["edges"] = load_graph(conn, pid)
     p["sources"] = [row_dict(r) for r in conn.execute("SELECT * FROM sources WHERE project_id=? ORDER BY id", (pid,))]
     SG = load_system_graph(conn)
+    FB = feeds_by_source(conn, pid)
     for r in p["sources"]:
         r["systems"] = [SG["systems"][i]["name"] for i in SG["links"].get(r["id"], [])]
+        r["fed_by"] = [_feed_view(f) for f in FB.get(r["id"], [])]     # schema 7: upstream processes
+    # schema 7: where this process's outputs go (inputs of other processes fed by it)
+    p["feeds_out"] = [{"to_process_id": f["to_project_id"], "to_process_name": conn.execute(
+        "SELECT name FROM projects WHERE id = ?", (f["to_project_id"],)).fetchone()["name"], "source_id": f["source_id"],
+        "source_name": f["source_name"], "node_id": f["node_id"], "node_title": f["node_title"]}
+        for f in load_feeds(conn, "WHERE f.from_project_id = ?", (pid,))]
     p["recipients"] = [row_dict(r) for r in conn.execute(
         "SELECT r.* FROM delivery_recipients r JOIN nodes n ON n.id = r.node_id WHERE n.project_id=? ORDER BY r.id", (pid,))]
     p["run_progress"] = {n["id"]: run_progress(conn, n["id"], n) for n in p["nodes"]
@@ -3084,7 +3306,7 @@ def h_export_all(conn, g, q, b):
                "flowkb_backup_%s.json" % datetime.date.today().isoformat())
 
 
-def import_one(conn, doc, name_override=None, client_override=None):
+def import_one(conn, doc, name_override=None, client_override=None, pending_feeds=None):
     if not isinstance(doc, dict) or not isinstance(doc.get("nodes", []), list):
         raise ApiError(400, "Not a Flow KB process export")
     proj = doc.get("project") or {}
@@ -3099,7 +3321,7 @@ def import_one(conn, doc, name_override=None, client_override=None):
         import_systems(conn, doc["systems"])
     copy_graph(conn, nodes, edges, pid, sources=lst("sources"), recipients=lst("delivery_recipients"),
                runs=lst("check_runs"), links=lst("node_links"), run_rows=lst("check_run_rows"),
-               settings=proj.get("settings"))
+               settings=proj.get("settings"), pending_feeds=pending_feeds)
     return pid
 
 
@@ -3107,7 +3329,13 @@ def h_import(conn, g, q, b):
     if not isinstance(b, dict):
         raise ApiError(400, "Expected a JSON object")
     if b.get("format") == "flowkb-backup":
-        ids = [import_one(conn, d) for d in b.get("projects", [])]
+        pending, id_map, ids = [], {}, []
+        for d in b.get("projects", []):
+            ids.append(import_one(conn, d, pending_feeds=pending))
+            old = ((d or {}).get("project") or {}).get("id") if isinstance(d, dict) else None
+            if old is not None:
+                id_map[old] = ids[-1]
+        relink_feeds(conn, pending, id_map)     # process-to-process lineage between the restored processes
         return 201, {"imported_project_ids": ids}
     name = (b.get("project") or {}).get("name") or "Imported process"
     existing = conn.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone()
@@ -3736,6 +3964,10 @@ def h_create_source(conn, g, q, b):
         log_event(conn, pid, "source_systems_changed", actor, source_id=sid,
                   detail={"name": f["name"], "systems": [r["name"] for r in conn.execute(
                       "SELECT s.name FROM source_origins o JOIN systems s ON s.id=o.system_id WHERE o.source_id=?", (sid,))]})
+    feeds = _feeds_arg(b)
+    if feeds is not None:          # schema 7: the input is fed by another process
+        if set_source_feeds(conn, get_source_row(conn, sid), feeds, actor):
+            _feeds_event(conn, get_source_row(conn, sid), actor)
     node_id = None
     if b.get("node_id"):
         node_id = check_node_ref(conn, pid, b["node_id"], ("input",), "node_id")
@@ -3788,9 +4020,56 @@ def h_update_source(conn, g, q, b):
             log_event(conn, s["project_id"], "source_systems_changed", actor, source_id=s["id"],
                       detail={"name": s["name"], "systems": [r["name"] for r in conn.execute(
                           "SELECT s.name FROM source_origins o JOIN systems s ON s.id=o.system_id WHERE o.source_id=?", (s["id"],))]})
+    feeds = _feeds_arg(b)
+    if feeds is not None:          # schema 7: replaces the upstream processes ([] or null clears them)
+        if set_source_feeds(conn, s, feeds, actor):
+            _feeds_event(conn, s, actor)
     nodes_changed = _source_kind_side_effects(conn, get_source_row(conn, s["id"]), new_kind, actor)
     touch_project(conn, s["project_id"])
     return dict(h_get_source(conn, (str(s["id"]),), q, None), nodes_changed=nodes_changed)
+
+
+def _feeds_arg(b):
+    """The upstream-process part of a create / update source body, or None when it is not mentioned. fed_by: a list (see
+    _feed_items); from_process_id / from_node_id: shorthand for one upstream (null / "" for both clears)."""
+    if "fed_by" in b:
+        return b["fed_by"] or []
+    if "from_process_id" in b or "from_node_id" in b:
+        if b.get("from_process_id") in (None, "") and b.get("from_node_id") in (None, ""):
+            return []
+        return [{"process_id": b.get("from_process_id"), "node_id": b.get("from_node_id"), "note": b.get("feed_note")}]
+    return None
+
+
+def h_link_process_feed(conn, g, q, b):
+    """Say that an input is fed by another process (schema 7): POST /api/process-feeds or /api/sources/{sid}/fed-by.
+    Body: source_id or input_node_id (the downstream input), from_process_id (id or name) and / or from_node_id (an output or step of
+    that process), note, mode add (default) | remove | replace. Returns the input's upstream processes and the process links."""
+    b = b or {}
+    actor = actor_of(q, b)
+    sid = g[0] if g else b.get("source_id")
+    if sid in (None, "") and b.get("input_node_id") not in (None, ""):
+        r = conn.execute("SELECT type, source_id FROM nodes WHERE id = ?", (str(b["input_node_id"]),)).fetchone()
+        if not r:
+            raise ApiError(404, "Node %s not found" % b["input_node_id"])
+        if r["type"] != "input" or not r["source_id"]:
+            raise ApiError(400, "input_node_id must be an input node linked to a data source")
+        sid = r["source_id"]
+    if sid in (None, ""):
+        raise ApiError(400, "source_id or input_node_id is required")
+    s = get_source_row(conn, sid)
+    mode = b.get("mode") or "add"
+    if mode not in ("add", "remove", "replace"):
+        raise ApiError(400, "mode must be add, remove or replace")
+    proc = b.get("from_process_id")
+    node = b.get("from_node_id") if b.get("from_node_id") not in (None, "") else b.get("output_node_id")
+    before = [(f["process_id"], f["node_id"], f["note"]) for f in load_feeds(conn, "WHERE f.source_id = ?", (s["id"],))]
+    fed = link_source_process(conn, s, proc, node, _opt_str(b.get("note")), actor, mode)
+    if before != [(f["process_id"], f["node_id"], f["note"]) for f in fed]:
+        _feeds_event(conn, s, actor)
+        touch_project(conn, s["project_id"])
+    return {"source_id": s["id"], "source_name": s["name"], "process_id": s["project_id"], "fed_by": fed,
+            "process_links": [l for l in process_links(conn) if s["project_id"] in (l["from_process_id"], l["to_process_id"])]}
 
 
 def h_delete_source(conn, g, q, b):
@@ -3928,6 +4207,7 @@ def priority_score(s, nodes, outs):
 
 def compute_migration(conn, pid=None):
     SG = load_system_graph(conn)
+    FB = feeds_by_source(conn, pid)
     where, args = ("WHERE project_id = ?", (pid,)) if pid is not None else ("", ())
     projects = {r["id"]: r for r in conn.execute(
         "SELECT * FROM projects %s" % ("WHERE id = ?" if pid is not None else ""), args)}
@@ -3977,6 +4257,8 @@ def compute_migration(conn, pid=None):
         d["system_chips"] = [{"id": i, "name": SG["systems"][i]["name"], "kind": SG["systems"][i]["kind"],
                               "color": SG["systems"][i]["color"]} for i in SG["links"].get(s["id"], [])]
         d["systems"] = [c["name"] for c in d["system_chips"]]
+        d["fed_by"] = [_feed_view(f) for f in FB.get(s["id"], [])]
+        d["origin_resolved"] = bool(d["systems"] or d["fed_by"])     # a system or another process says where it comes from
         d["extract_method_label"] = EXTRACT_METHOD_LABELS.get(s["extract_method"]) if s["extract_method"] else None
         d.update(maturity_view(s, SG))
         d.update({"project_name": pr["name"], "client": pr["client"], "kind_label": SOURCE_KIND_LABELS[s["source_kind"]],

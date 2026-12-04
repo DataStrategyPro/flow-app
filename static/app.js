@@ -18,6 +18,10 @@ const S = {
   phaseView: 'all', showRetired: false,
   sysNodes: new Map(),       // 'sys:<id>' -> source-system node drawn left of the inputs it feeds (derived from inputs' systems; not stored)
   showSys: localStorage.getItem('flowkb.showSystems') !== '0', allLabels: localStorage.getItem('flowkb.allLabels') === '1',
+  procNodes: new Map(),      // 'proc:<id>' -> upstream-process node left of the inputs another process feeds (derived from inputs' fed_by; not stored)
+  showProcs: localStorage.getItem('flowkb.showUpstreamProcesses') !== '0',
+  chain: { open: false, data: null, graphs: new Map(), expanded: new Set(JSON.parse(localStorage.getItem('flowkb.chain.expanded') || '[]')),
+           sys: localStorage.getItem('flowkb.chain.sys') !== '0', shared: localStorage.getItem('flowkb.chain.shared') !== '0', k: null },
   hl: null,                  // Set of node ids highlighted from the sources view
   pane: { open: false, scope: 'project', sort: 'priority', dir: -1, filter: 'all', stage: 'all', q: '', data: null, sel: null },
 };
@@ -53,7 +57,7 @@ const T = t => {
   const name = String(t == null ? 'unknown' : t).replace(/_/g, ' ');
   return { label: name, short: name, color: '#6b7280', fields: [], summary: [], shape: 'box', help: '', title_label: 'Title', title_placeholder: 'Title', unknown: true };
 };
-const APP_JS_VERSION = '3.4.3';   // must equal APP_VERSION in flowkb_core.py (tests/test_assets.py checks)
+const APP_JS_VERSION = '3.5.0';   // must equal APP_VERSION in flowkb_core.py (tests/test_graph_layout.py checks)
 
 /* ---------------- API & save status ---------------- */
 function setStatus() {
@@ -160,6 +164,7 @@ function bounds() {
   const add = id => { const b = box(id); x1 = Math.min(x1, b.x); y1 = Math.min(y1, b.y); x2 = Math.max(x2, b.x + b.w); y2 = Math.max(y2, b.y + b.h); };
   for (const n of S.nodes.values()) if (isVisible(n)) add(n.id);
   for (const sn of S.sysNodes.values()) if (sn.visible) add(sn.id);
+  for (const pn of S.procNodes.values()) if (pn.visible) add(pn.id);
   return isFinite(x1) ? { x1, y1, x2, y2 } : null;
 }
 function fitView() {
@@ -307,14 +312,14 @@ function setNodeField(id, key, value, sourceEl, isCol) {
 function renderAll() {
   nodeLayer.innerHTML = ''; S.els.clear();
   for (const n of S.nodes.values()) buildNode(n);
-  buildSysNodes();
+  buildSysNodes(); buildProcNodes();
   renderPhaseStrip(); renderRetiredCard();
   renderEdges(); updateEmpty();
 }
 function updateEmpty() { $('#emptyHint').hidden = S.nodes.size > 0; }
 
 /* ---------------- Edges ---------------- */
-function box(id) { const n = S.nodes.get(id) || S.sysNodes.get(id), el = S.els.get(id); return { x: n.x, y: n.y, w: el ? el.offsetWidth : 220, h: el ? el.offsetHeight : 72 }; }
+function box(id) { const n = S.nodes.get(id) || S.sysNodes.get(id) || S.procNodes.get(id), el = S.els.get(id); return { x: n.x, y: n.y, w: el ? el.offsetWidth : 220, h: el ? el.offsetHeight : 72 }; }
 function anchor(b, side) {
   return side === 'r' ? [b.x + b.w, b.y + b.h / 2] : side === 'l' ? [b.x, b.y + b.h / 2] : side === 't' ? [b.x + b.w / 2, b.y] : [b.x + b.w / 2, b.y + b.h];
 }
@@ -351,6 +356,17 @@ function renderEdges() {
     const draw = (to, cls) => { const g = geometry(box(sn.id), box(to)), grp = svg('g', { class: 'sysfeed ' + cls }); grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': 'url(#arrowSys)' })); edgeLayer.append(grp); };
     for (const id of sn.inputs) { const n = S.nodes.get(id); if (n && isVisible(n)) draw(id, ''); }
     for (const t of sn.feeds) { const tn = S.sysNodes.get(t); if (tn && tn.visible) draw(t, 'chain'); }
+  }
+  // upstream processes -> the inputs they feed (labelled with the output they come from)
+  for (const pn of S.procNodes.values()) {
+    if (!pn.visible) continue;
+    for (const f of pn.feeds) {
+      const n = S.nodes.get(f.input); if (!n || !isVisible(n)) continue;
+      const g = geometry(box(pn.id), box(f.input)), grp = svg('g', { class: 'procfeed' });
+      grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': 'url(#arrowProc)' }));
+      if (f.title) { const t = svg('title', {}); t.textContent = 'From output: ' + f.title; grp.append(t); }  // the upstream node already names the output
+      edgeLayer.append(grp);
+    }
   }
   for (const e of S.edges.values()) {
     if (!S.nodes.has(e.source_id) || !S.nodes.has(e.target_id)) continue;
@@ -420,6 +436,7 @@ function buildSysNodes() {
   refreshSysNodes();
 }
 function refreshSysNodes() {
+  refreshProcNodes();
   // a system shows while any input it supplies (directly, or through a system it feeds) is visible and "Source systems" is on
   const live = new Set();
   const mark = sn => { if (live.has(sn.id)) return; live.add(sn.id); for (const o of S.sysNodes.values()) if (o.feeds.includes(sn.id)) mark(o); };
@@ -433,10 +450,11 @@ function refreshSysNodes() {
   }
 }
 function placeSysNodes() {
-  const vis = Array.from(S.sysNodes.values()).filter(sn => sn.visible); if (!vis.length) return;
+  // source systems and upstream processes share the columns left of the inputs (placed together so they never overlap)
+  const vis = Array.from(S.sysNodes.values()).filter(sn => sn.visible).concat(Array.from(S.procNodes.values()).filter(pn => pn.visible)); if (!vis.length) return;
   const ins = Array.from(S.nodes.values()).filter(n => n.type === 'input' && isVisible(n));
   const leftX = ins.length ? Math.min(...ins.map(n => n.x)) : 40;
-  const specs = vis.map(sn => { const el = S.els.get(sn.id); return { id: sn.id, w: el.offsetWidth || 170, h: el.offsetHeight || 46, inputs: sn.inputs.filter(id => isVisible(S.nodes.get(id))), feeds: sn.feeds.filter(t => S.sysNodes.get(t) && S.sysNodes.get(t).visible) }; });
+  const specs = vis.map(sn => { const el = S.els.get(sn.id); return { id: sn.id, w: el.offsetWidth || 170, h: el.offsetHeight || 46, inputs: sn.inputs.filter(id => isVisible(S.nodes.get(id))), feeds: (sn.type === 'system' ? sn.feeds : []).filter(t => S.sysNodes.get(t) && S.sysNodes.get(t).visible) }; });
   const pos = FlowLayout.placeSystems(specs, id => { const n = S.nodes.get(id), el = S.els.get(id); return n && el ? { x: n.x, y: n.y, w: el.offsetWidth, h: el.offsetHeight } : null; }, leftX);
   for (const sn of vis) { const p = pos[sn.id]; if (!p) continue; sn.x = Math.round(p.x); sn.y = Math.round(p.y); const el = S.els.get(sn.id); el.style.left = sn.x + 'px'; el.style.top = sn.y + 'px'; }
 }
@@ -536,6 +554,7 @@ function renderNodePanel(P, n) {
   if (n.type === 'input') renderSourceSection(P, n);
   if (n.type === 'verification' || n.type === 'check') renderRunsSection(P, n);
   if (n.type === 'output') renderOutputDeliverySection(P, n);
+  if (n.type === 'output' || n.type === 'process') renderFeedsOutSection(P, n);
   if (n.type === 'delivery') renderRecipientsSection(P, n);
   if (['process', 'check', 'input', 'output'].includes(n.type)) renderMappingsSection(P, n);
   renderLinksSection(P, n);
@@ -624,7 +643,7 @@ function onHandlePointerDown(e) {
 }
 canvas.addEventListener('pointerdown', e => {
   if (e.button !== 0 && e.button !== 1) return;
-  if (e.target.closest('.node:not(.t-system)') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
+  if (e.target.closest('.node:not(.t-system):not(.t-upproc)') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
   if (document.activeElement && document.activeElement !== canvas && document.activeElement.blur) document.activeElement.blur();
   if (S.sel) select(null);
   drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: S.view.x, vy: S.view.y };
@@ -690,7 +709,7 @@ async function tidy() {
   // size of every node, including ones hidden by the phase filter, so the layout is the same whichever phase is on screen
   const size = id => { const el = S.els.get(id), was = el.hidden; if (was) el.hidden = false; const r = { w: el.offsetWidth || 220, h: el.offsetHeight || 72 }; if (was) el.hidden = true; return r; };
   const r = canvas.getBoundingClientRect();
-  const sysAll = S.showSys ? Array.from(S.sysNodes.values()) : [];
+  const sysAll = (S.showSys ? Array.from(S.sysNodes.values()) : []).concat(S.showProcs ? Array.from(S.procNodes.values()).map(pn => ({ id: pn.id, inputs: pn.inputs, feeds: [] })) : []);
   const lay = FlowLayout.compute({
     nodes: nodes.map(n => Object.assign({ id: n.id, type: n.type, x: n.x, y: n.y, partner: n.type === 'verification' ? n.verifies_node_id : null }, size(n.id))),
     edges: Array.from(S.edges.values()).map(e => ({ s: e.source_id, t: e.target_id })),
@@ -941,6 +960,7 @@ function wire() {
   $('#btnSearch').addEventListener('click', searchDialog);
   $('#btnSql').addEventListener('click', sqlDialog);
   $('#btnOverview').addEventListener('click', () => toggleOverview().catch(fail));
+  $('#btnChain').addEventListener('click', () => toggleChain().catch(fail));
   $('#btnSystems').addEventListener('click', () => { IN.tab = 'system'; inputsDialog(); });
   $('#btnInputs').addEventListener('click', () => { IN.tab = 'list'; inputsDialog(); });
   $('#btnMappings').addEventListener('click', () => mappingsDialog());
@@ -1013,6 +1033,11 @@ function renderPhaseStrip() {
   const sc = h('input', { type: 'checkbox' }); sc.checked = S.showSys;
   sc.addEventListener('change', () => { S.showSys = sc.checked; localStorage.setItem('flowkb.showSystems', sc.checked ? '1' : '0'); refreshSysNodes(); renderEdges(); });
   el.append(h('label', { class: 'retired-toggle', title: 'A node for each upstream system (SAP, TM1...) feeding the inputs' }, sc, ' Source systems'));
+  if (S.procNodes.size) {
+    const pc = h('input', { type: 'checkbox' }); pc.checked = S.showProcs;
+    pc.addEventListener('change', () => { S.showProcs = pc.checked; localStorage.setItem('flowkb.showUpstreamProcesses', pc.checked ? '1' : '0'); refreshSysNodes(); renderEdges(); });
+    el.append(h('label', { class: 'retired-toggle', title: 'A node for each other process whose output feeds an input here. Double-click it to open that process.' }, pc, ' Upstream processes'));
+  }
   const lc = h('input', { type: 'checkbox' }); lc.checked = S.allLabels;
   lc.addEventListener('change', () => { S.allLabels = lc.checked; localStorage.setItem('flowkb.allLabels', lc.checked ? '1' : '0'); renderEdges(); });
   el.append(h('label', { class: 'retired-toggle', title: 'Edges in a bundle show their label when you hover them; tick to show every label' }, lc, ' All edge labels'));
@@ -1080,6 +1105,7 @@ function renderSourceSection(P, n) {
   if (s.replaced_by_node_id && s.replaced_by_node_id !== n.id) { const o = S.nodes.get(s.replaced_by_node_id); box.append(h('div', { class: 'muted small' }, 'Replaced by ', o ? h('a', { text: o.title || '(untitled)', onclick: () => gotoNode(o.id) }) : '(deleted input)')); }
   if (s.source_kind === 'eliminated' && s.eliminated_reason) box.append(h('div', { class: 'muted small', text: 'Eliminated: ' + s.eliminated_reason }));
   renderOriginSection(box, s, n);
+  renderFedBySection(box, s, n);
   box.append(fld('provided_by', 'Supplying team / person (who produces the extract)'), fld('provider_contact', 'Provider contact'),
     fld('extract_method', 'How the extract is produced', 'select', [{ value: '', label: '—' }].concat((S.schema.extract_methods || []).map(m => ({ value: m, label: methodLabel(m) })))),
     fld('upstream_system', 'Upstream system, free-text note'),
@@ -1574,11 +1600,14 @@ async function goTo(pid, nodeId) { closeModal(null); hideOverview(true); await o
 /* ---------- process overview: each process is one collapsed node, shared inputs connect to several ---------- */
 function hideOverview(quiet) {
   S.overview.open = false; const o = $('#overview'); if (o) o.hidden = true;
-  $('#canvas').style.display = ''; $('#btnOverview').classList.remove('on');
+  $('#btnOverview').classList.remove('on');
+  hideChain(true);
+  $('#canvas').style.display = '';
   if (!quiet) { requestEdges(); }
 }
 async function toggleOverview() {
   if (S.overview.open) return hideOverview();
+  hideChain(true);
   S.overview.open = true; closePane(); $('#canvas').style.display = 'none'; $('#overview').hidden = false; $('#btnOverview').classList.add('on');
   await loadOverview();
 }
@@ -1630,6 +1659,7 @@ function renderOverview() {
     sysAll.length ? h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: S.overview.colour, onchange: e => { S.overview.colour = e.target.checked; renderOverview(); } }), ' Colour inputs by system') : null,
     h('button', { text: 'Ranked list of inputs', onclick: () => { IN.tab = 'list'; inputsDialog(); } }),
     h('button', { text: 'By system…', title: 'How many input sheets come from each system, manual versus automated', onclick: () => { IN.tab = 'system'; inputsDialog(); } }),
+    h('button', { text: 'Process chain ▸', title: 'Which process feeds which: every process collapsed, expand any of them', onclick: () => toggleChain().catch(fail) }),
     h('button', { class: 'primary', text: S.project ? 'Back to “' + S.project.name + '”' : 'Back to flow', onclick: () => hideOverview() }));
   const stage = h('div', { class: 'ov-stage', style: `height:${H}px;min-width:${X2 + PW + 40}px` });
   const sv = svg('svg', { class: 'ov-edges', width: X2 + PW + 40, height: H });
@@ -1691,6 +1721,295 @@ function renderOverview() {
   if (!procs.length) stage.append(h('p', { class: 'muted', style: 'padding:90px 28px', text: 'No processes yet. Use “＋ New process”.' }));
   el.append(head, h('div', { class: 'ov-scroll' }, stage));
 }
+
+/* ---------- upstream-process nodes (3.5.0): another process whose output feeds an input of this one ---------- */
+/* Derived from the inputs' "Fed by another process" (fed_by), never stored. One node per upstream process, left of the inputs it
+   feeds, beside the source systems; double-click it to open that process at the output. "Upstream processes" hides them. */
+function buildProcNodes() {
+  for (const pn of S.procNodes.values()) { const el = S.els.get(pn.id); if (el) el.remove(); S.els.delete(pn.id); }
+  S.procNodes.clear();
+  for (const n of S.nodes.values()) {
+    if (n.type !== 'input' || !n.source_id) continue;
+    const src = S.sources.get(n.source_id); if (!src) continue;
+    for (const f of src.fed_by || []) {
+      const id = 'proc:' + f.process_id;
+      if (!S.procNodes.has(id)) S.procNodes.set(id, { id, type: 'upproc', pid: f.process_id, name: f.process_name, inputs: [], feeds: [], x: 0, y: 0, visible: false });
+      const pn = S.procNodes.get(id);
+      if (!pn.inputs.includes(n.id)) pn.inputs.push(n.id);
+      pn.feeds.push({ input: n.id, node: f.node_id, title: f.node_title || '', note: f.note || '' });
+    }
+  }
+  for (const pn of S.procNodes.values()) {
+    const outs = Array.from(new Set(pn.feeds.map(f => f.title).filter(Boolean)));
+    const el = h('div', { class: 'node t-upproc', 'data-id': pn.id, title: pn.name + (outs.length ? ' · ' + outs.join(', ') : '') + '. Double-click to open this process.' },
+      h('div', { class: 'head' }, h('span', { text: 'Upstream process' }), h('span', { class: 'sk', text: '↗' })), h('div', { class: 'title', text: pn.name }), h('div', { class: 'summary' }));
+    el.addEventListener('pointerdown', onNodePointerDown);
+    el.addEventListener('dblclick', ev => { ev.stopPropagation(); const f = pn.feeds.find(x => x.node); openProject(pn.pid, f ? f.node : null).catch(fail); });
+    S.els.set(pn.id, el); nodeLayer.append(el);
+  }
+  refreshProcNodes();
+}
+function refreshProcNodes() {
+  for (const pn of S.procNodes.values()) {
+    const live = pn.feeds.filter(f => isVisible(S.nodes.get(f.input)));
+    pn.visible = S.showProcs && live.length > 0;
+    const el = S.els.get(pn.id); if (!el) continue;
+    el.hidden = !pn.visible;
+    const outs = Array.from(new Set(live.map(f => f.title).filter(Boolean)));
+    const t = (outs.length ? outs.join(', ') + ' → ' : '') + plural(new Set(live.map(f => f.input)).size, 'input');
+    const sm = $('.summary', el); if (sm.textContent !== t) sm.textContent = t;
+  }
+}
+
+/* the "Fed by another process" section of an input's side panel */
+function renderFedBySection(box, s, n) {
+  const fed = s.fed_by || [];
+  box.append(h('div', { class: 'section-title', text: 'Fed by another process' }));
+  box.append(h('div', { class: 'hint small', text: 'When this input is an output of another process (a sheet pasted in or linked from another workbook), say which one. The Chain view then shows the processes as a chain, and this input counts as having a known origin.' }));
+  const row = h('div', { class: 'sys-row' });
+  if (!fed.length) row.append(h('span', { class: 'muted small', text: 'Not fed by another process.' }));
+  for (const f of fed) {
+    row.append(h('span', { class: 'proc-chip-x' },
+      h('a', { class: 'proc-chip', title: 'Open ' + f.process_name + (f.note ? ' · ' + f.note : ''), onclick: () => openProject(f.process_id, f.node_id || null).catch(fail) }, '↗ ', f.process_name, f.node_title ? h('span', { class: 'muted', text: ' › ' + f.node_title }) : null),
+      h('button', { class: 'x', text: '✕', title: 'This input is not fed by that process', onclick: async () => { try { await api('POST', `/api/sources/${s.id}/fed-by`, { from_process_id: f.process_id, mode: 'remove' }); await reloadProject(n.id); } catch (e) { fail(e); } } })));
+  }
+  box.append(row);
+  box.append(h('button', { class: 'sys-add fedby-add', text: '＋ Fed by another process…', onclick: () => fedByDialog(s, n) }));
+}
+async function fedByDialog(s, n) {
+  let ch; try { ch = await api('GET', '/api/process-chain'); } catch (e) { return fail(e); }
+  const procs = ch.processes.filter(p => p.id !== S.project.id);
+  if (!procs.length) return toast('There is no other process yet.', true);
+  const psel = h('select'), osel = h('select'), note = h('input', { type: 'text', placeholder: 'e.g. values pasted from Results; external-link formula' });
+  procs.forEach(p => psel.append(h('option', { value: p.id, text: p.name })));
+  const fill = () => {
+    const p = procs.find(x => String(x.id) === psel.value); osel.innerHTML = '';
+    osel.append(h('option', { value: '', text: '— the process in general —' }));
+    (p ? p.outputs : []).forEach(o => osel.append(h('option', { value: o.id, text: (o.type === 'output' ? 'Output: ' : 'Step: ') + (o.title || '(untitled)') })));
+    const firstOut = p && p.outputs.find(o => o.type === 'output'); if (firstOut) osel.value = firstOut.id;
+  };
+  psel.addEventListener('change', fill); fill();
+  const body = h('div', {}, h('p', { class: 'hint', text: 'Pick the process this input comes from, then the output (or step) it is taken from.' }),
+    panelField('Process', psel), panelField('Its output', osel), panelField('How it arrives (optional)', note));
+  const ok = async () => {
+    try { await api('POST', `/api/sources/${s.id}/fed-by`, { from_process_id: Number(psel.value), from_node_id: osel.value || null, note: note.value || null }); closeModal(true); await reloadProject(n.id); toast('Linked to ' + psel.options[psel.selectedIndex].text); }
+    catch (e) { fail(e); }
+  };
+  openModal('This input is fed by another process', body, [h('button', { text: 'Cancel', onclick: () => closeModal(null) }), h('button', { class: 'primary', text: 'Link', onclick: ok })]);
+}
+/* on an output (or step): which other processes take it as an input */
+function renderFeedsOutSection(P, n) {
+  const outs = ((S.project && S.project.feeds_out) || []).filter(f => f.node_id === n.id);
+  const general = n.type === 'output' ? ((S.project && S.project.feeds_out) || []).filter(f => !f.node_id) : [];
+  if (!outs.length && !general.length) return;
+  P.append(h('div', { class: 'section-title', text: 'Feeds other processes' }));
+  const ul = h('ul', { class: 'conn-list' });
+  for (const f of outs.concat(general)) ul.append(h('li', {}, h('span', { class: 'pill t-upproc', text: 'Process' }),
+    h('a', { text: f.to_process_name + ' › ' + f.source_name, onclick: () => openProject(f.to_process_id, null).catch(fail) }),
+    f.node_id ? null : h('span', { class: 'muted', text: '(the process in general)' })));
+  P.append(ul);
+}
+
+/* ---------- process chain (3.5.0): collapse every process into one node, expand any of them inline ---------- */
+const CX = { PW: 260, PH: 136, NW: 178, NH: 46, HEAD: 40, PAD: 18 };
+function hideChain(quiet) {
+  if (!S.chain.open) return;
+  S.chain.open = false; const c = $('#chain'); if (c) c.hidden = true; document.body.classList.remove('chain-open');
+  $('#btnChain').classList.remove('on');
+  if (!S.overview.open) $('#canvas').style.display = '';
+  if (!quiet) requestEdges();
+}
+async function toggleChain() {
+  if (S.chain.open) { hideChain(); return; }
+  if (S.overview.open) { S.overview.open = false; $('#overview').hidden = true; $('#btnOverview').classList.remove('on'); }
+  closePane();
+  S.chain.open = true; $('#canvas').style.display = 'none'; $('#chain').hidden = false; $('#btnChain').classList.add('on'); document.body.classList.add('chain-open');
+  await loadChain();
+}
+async function loadChain() {
+  try {
+    S.chain.data = await api('GET', '/api/process-chain'); S.chain.graphs.clear();
+    const ids = new Set(S.chain.data.processes.map(p => p.id));
+    for (const id of Array.from(S.chain.expanded)) if (!ids.has(id)) S.chain.expanded.delete(id);
+    await Promise.all(Array.from(S.chain.expanded).map(chainGraph));
+    renderChain();
+  } catch (e) { fail(e); }
+}
+function saveChainState() { localStorage.setItem('flowkb.chain.expanded', JSON.stringify(Array.from(S.chain.expanded))); }
+async function chainGraph(pid) {
+  if (S.chain.graphs.has(pid)) return S.chain.graphs.get(pid);
+  const p = await api('GET', '/api/projects/' + pid);
+  const nodes = p.nodes.filter(n => !isRetired(n)), keep = new Set(nodes.map(n => n.id));
+  const edges = p.edges.filter(e => keep.has(e.source_id) && keep.has(e.target_id));
+  const lay = FlowLayout.compute({ nodes: nodes.map(n => ({ id: n.id, type: n.type, x: n.x, y: n.y, w: CX.NW, h: CX.NH, partner: n.type === 'verification' ? n.verifies_node_id : null })),
+    edges: edges.map(e => ({ s: e.source_id, t: e.target_id })), systems: [], aspect: 1.6, opts: { gapX: 44, gapY: 14, subGap: 16, bandGap: 30, minRows: 3, maxRows: 8 } });
+  const g = { pid, nodes, edges, pos: lay.pos, w: Math.max(CX.PW, lay.width + 2 * CX.PAD), h: (nodes.length ? lay.height + 2 * CX.PAD : 40) + CX.HEAD,
+              sources: new Map((p.sources || []).map(s => [s.id, s])) };
+  S.chain.graphs.set(pid, g); return g;
+}
+async function expandProcess(pid, on) {
+  if (on) { await chainGraph(pid); S.chain.expanded.add(pid); } else S.chain.expanded.delete(pid);
+  saveChainState(); renderChain();
+}
+async function expandAll(on) {
+  const d = S.chain.data; if (!d) return;
+  if (on) { await Promise.all(d.processes.map(p => chainGraph(p.id))); d.processes.forEach(p => S.chain.expanded.add(p.id)); } else S.chain.expanded.clear();
+  saveChainState(); S.chain.k = null; renderChain();
+}
+function renderChain() {
+  const el = $('#chain'), d = S.chain.data; el.innerHTML = ''; if (!d) return;
+  const exp = id => S.chain.expanded.has(id) && S.chain.graphs.has(id);
+  const procs = d.processes.map(p => { const g = exp(p.id) ? S.chain.graphs.get(p.id) : null; return { id: 'p' + p.id, pid: p.id, p, g, w: g ? g.w : CX.PW, h: g ? g.h : CX.PH }; });
+  const pById = new Map(procs.map(x => [x.pid, x]));
+  const links = d.links.map(l => ({ s: 'p' + l.from_process_id, t: 'p' + l.to_process_id, l }));
+  // upstream: source systems (furthest left) and shared inputs, each pointing at the processes it feeds
+  const showSys = S.chain.sys && d.systems.length > 0, showShared = S.chain.shared && d.shared_inputs.length > 0;
+  const maxDepth = showSys ? Math.max(0, ...d.systems.map(x => x.depth || 0)) : 0;
+  const ups = [];
+  if (showSys) for (const sy of d.systems) ups.push({ id: 'sys' + sy.id, kind: 'sys', sy, w: 190, h: 56, col: -((showShared ? 2 : 1) + (maxDepth - (sy.depth || 0))), targets: sy.feeds.map(f => 'p' + f.process_id) });
+  if (showShared) for (const x of d.shared_inputs) ups.push({ id: 'sh' + x.id, kind: 'shared', x, w: 210, h: 54, col: -1, targets: x.processes.map(q => 'p' + q.process_id) });
+  const lay = FlowLayout.chain({ procs, links, upstream: ups, opts: { gapX: 170, upGap: 70 } });
+  const backIdx = new Set(lay.back);
+  const W = lay.width + 80, H = lay.height + 80;
+  // header: what is on screen and the controls
+  const sm = d.summary;
+  const head = h('div', { class: 'ov-head' },
+    h('b', { text: 'Process chain' }),
+    h('span', { class: 'muted', text: `${plural(sm.processes, 'process', 'processes')} · ${plural(sm.links, 'link')} between processes · ${plural(sm.inputs_fed_by_process, 'input')} fed by another process` + (sm.orphans ? ` · ${sm.orphans} not linked` : '') }),
+    h('button', { text: 'Expand all', onclick: () => expandAll(true).catch(fail) }),
+    h('button', { text: 'Collapse all', onclick: () => expandAll(false).catch(fail) }),
+    d.systems.length ? h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: S.chain.sys, onchange: e => { S.chain.sys = e.target.checked; localStorage.setItem('flowkb.chain.sys', e.target.checked ? '1' : '0'); renderChain(); } }), ' Source systems') : null,
+    d.shared_inputs.length ? h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: S.chain.shared, onchange: e => { S.chain.shared = e.target.checked; localStorage.setItem('flowkb.chain.shared', e.target.checked ? '1' : '0'); renderChain(); } }), ' Shared inputs') : null,
+    h('span', { class: 'cx-zoom' }, h('button', { text: '−', title: 'Zoom out', onclick: () => zoomChain(1 / 1.2) }), h('button', { class: 'cx-k', text: 'Fit', title: 'Zoom to fit', onclick: () => { S.chain.k = null; renderChain(); } }), h('button', { text: '＋', title: 'Zoom in', onclick: () => zoomChain(1.2) })),
+    h('button', { class: 'primary', text: S.project ? 'Back to “' + S.project.name + '”' : 'Back to flow', onclick: () => hideChain() }));
+  el.append(head);
+  if (d.cycles.length) el.append(h('div', { class: 'cx-banner warn', text: '⚠ Loop: ' + d.cycles.map(c => c.map(id => (pById.get(id) || { p: { name: id } }).p.name).join(' → ') + ' → …').join('; ') + '. Each feeds the next and the last feeds the first again (often last period\'s output used this period). The link that closes the loop is drawn in red.' }));
+  if (!sm.links && d.processes.length > 1) el.append(h('div', { class: 'cx-banner', text: 'No process feeds another yet. Open an input that is another process\'s output and use “＋ Fed by another process…” in its side panel (or link_input_to_process over MCP).' }));
+  const scroll = h('div', { class: 'ov-scroll cx-scroll' });
+  const stage = h('div', { class: 'cx-stage', style: `width:${W}px;height:${H}px` });
+  const sizer = h('div', { class: 'cx-sizer' }, stage);
+  scroll.append(sizer); el.append(scroll);
+  const edges = svg('svg', { class: 'ov-edges cx-edges', width: W, height: H });
+  edges.innerHTML = '<defs><marker id="cxArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>' +
+    '<marker id="cxArrowP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>' +
+    '<marker id="cxArrowC" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker></defs>';
+  stage.append(edges);
+  const boxes = new Map();          // element id -> {x, y, w, h} in stage coordinates
+  const P = id => lay.pos[id];
+  if (lay.orphanTop != null && lay.orphans.length && lay.orphans.length < procs.length) stage.append(h('div', { class: 'ov-col-title', style: `left:40px;top:${lay.orphanTop - 22}px`, text: 'NOT LINKED TO OTHER PROCESSES' }));
+  // processes: a collapsed card, or a frame with the process's own graph inside
+  for (const x of procs) {
+    const p = x.p, at = P(x.id); if (!at) continue;
+    boxes.set(x.id, { x: at.x, y: at.y, w: x.w, h: x.h });
+    const c = p.counts, inp = p.inputs;
+    const inTxt = `${plural(inp.total, 'input')}` + (inp.from_process ? ` · ${inp.from_process} from a process` : '') + (inp.unresolved ? ` · ${inp.unresolved} origin unknown` : '');
+    const openBtn = h('a', { class: 'open', text: 'Open ▸', title: 'Open the full flow in the editor', onclick: ev => { ev.stopPropagation(); hideChain(true); openProject(p.id).catch(fail); } });
+    if (!x.g) {
+      const card = h('div', { class: 'ov-proc cx-proc' + (S.project && S.project.id === p.id ? ' current' : ''), 'data-pid': p.id, style: `left:${at.x}px;top:${at.y}px;width:${x.w}px;height:${x.h}px`, title: 'Click to expand ' + p.name + ' here' },
+        h('div', { class: 'nm', text: p.name }),
+        h('div', { class: 'sm' }, h('span', { class: 'pill ph-' + p.phase, text: PH_LABEL[p.phase] || p.phase })),
+        h('div', { class: 'cnt' }, `${plural(c.steps, 'step')} · ${plural(c.outputs, 'output')} · ${plural(c.checks, 'check')}`),
+        h('div', { class: 'cnt' + (inp.unresolved ? ' warn' : '') }, inTxt),
+        h('div', { class: 'cx-foot' }, h('span', { class: 'cx-exp', text: '▸ Expand' }), openBtn));
+      card.addEventListener('click', () => expandProcess(p.id, true).catch(fail));
+      stage.append(card);
+    } else {
+      const g = x.g;
+      const frame = h('div', { class: 'cx-frame' + (S.project && S.project.id === p.id ? ' current' : ''), 'data-pid': p.id, style: `left:${at.x}px;top:${at.y}px;width:${x.w}px;height:${x.h}px` },
+        h('div', { class: 'cx-fhead' }, h('button', { class: 'cx-col', text: '▾', title: 'Collapse', onclick: ev => { ev.stopPropagation(); expandProcess(p.id, false).catch(fail); } }),
+          h('span', { class: 'nm', text: p.name, title: p.name }), h('span', { class: 'pill ph-' + p.phase, text: PH_LABEL[p.phase] || p.phase }), openBtn));
+      frame.querySelector('.cx-fhead').addEventListener('click', () => expandProcess(p.id, false).catch(fail));
+      if (!g.nodes.length) frame.append(h('div', { class: 'muted small', style: 'padding:6px 12px', text: 'Empty process.' }));
+      stage.append(frame);
+      for (const n of g.nodes) {
+        const q = g.pos[n.id]; if (!q) continue;
+        const nx = at.x + CX.PAD + q.x - 40, ny = at.y + CX.HEAD + CX.PAD + q.y - 40, t = T(n.type);
+        const src = n.source_id ? g.sources.get(n.source_id) : null, fed = !!(src && src.fed_by && src.fed_by.length);
+        const nid = 'n' + n.id; boxes.set(nid, { x: nx, y: ny, w: CX.NW, h: CX.NH });
+        const ne = h('div', { class: 'cx-node t-' + n.type + (fed ? ' fed' : '') + (src && !fed && !(src.systems || []).length ? ' unresolved' : ''), 'data-nid': n.id, style: `left:${nx}px;top:${ny}px;width:${CX.NW}px;height:${CX.NH}px;--tc:${t.color}`,
+          title: (t.label || n.type) + ': ' + (n.title || '(untitled)') + (fed ? '\nFed by ' + src.fed_by.map(f => f.process_name + (f.node_title ? ' › ' + f.node_title : '')).join(', ') : '') + '\nDouble-click to open it in the editor.' },
+          h('div', { class: 'k', text: (t.short || t.label) + (fed ? ' · from a process' : '') }), h('div', { class: 'tt', text: n.title || '(untitled)' }));
+        ne.addEventListener('dblclick', ev => { ev.stopPropagation(); hideChain(true); openProject(p.id, n.id).catch(fail); });
+        stage.append(ne);
+      }
+    }
+  }
+  // upstream nodes
+  for (const u of ups) {
+    const at = P(u.id); if (!at) continue;
+    boxes.set(u.id, { x: at.x, y: at.y, w: u.w, h: u.h });
+    if (u.kind === 'sys') {
+      const sy = u.sy;
+      stage.append(h('div', { class: 'ov-sys cx-up', style: `left:${at.x}px;top:${at.y}px;width:${u.w}px;height:${u.h}px;border-color:${sy.color || '#6b7280'}`, title: sy.name + ' (' + sy.kind_label + ')' },
+        h('div', { class: 'nm' }, h('i', { style: 'background:' + (sy.color || '#6b7280') }), sy.name), h('div', { class: 'sm', text: (sy.kind_label || '') + (sy.feeds.length ? ' · ' + plural(sy.feeds.length, 'process', 'processes') : '') })));
+    } else {
+      const x = u.x;
+      stage.append(h('div', { class: 'ov-src cx-up k-' + (x.form_code === 'db' ? 'db_connection' : x.form_code === 'moving' ? 'pending' : x.form_code === 'eliminated' ? 'eliminated' : 'manual_excel') + ' shared', style: `left:${at.x}px;top:${at.y}px;width:${u.w}px;height:${u.h}px`, title: x.name + ' · shared by ' + plural(x.processes.length, 'process', 'processes') },
+        h('div', { class: 'nm', text: x.name }), h('div', { class: 'sm', text: 'Shared input · ' + plural(x.processes.length, 'process', 'processes') })));
+    }
+  }
+  // edges
+  const centre = b => [b.x + b.w / 2, b.y + b.h / 2];
+  const path = (a, b) => {
+    const [ax, ay] = centre(a), [bx, by] = centre(b);
+    let p1, p2, c1, c2;
+    if (b.x >= a.x + a.w - 4) { p1 = [a.x + a.w, ay]; p2 = [b.x, by]; const o = Math.max(30, (p2[0] - p1[0]) / 2); c1 = [p1[0] + o, p1[1]]; c2 = [p2[0] - o, p2[1]]; }
+    else if (b.x + b.w <= a.x + 4) { p1 = [a.x, ay]; p2 = [b.x + b.w, by]; const o = Math.max(60, (p1[0] - p2[0]) / 2); c1 = [p1[0] - o, p1[1] - 80]; c2 = [p2[0] + o, p2[1] - 80]; }
+    else { const down = by > ay; p1 = [ax, down ? a.y + a.h : a.y]; p2 = [bx, down ? b.y : b.y + b.h]; const o = Math.max(30, Math.abs(p2[1] - p1[1]) / 2) * (down ? 1 : -1); c1 = [p1[0], p1[1] + o]; c2 = [p2[0], p2[1] - o]; }
+    return { d: `M${p1[0]},${p1[1]} C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${p2[0]},${p2[1]}`, mid: [(p1[0] + 3 * c1[0] + 3 * c2[0] + p2[0]) / 8, (p1[1] + 3 * c1[1] + 3 * c2[1] + p2[1]) / 8] };
+  };
+  const draw = (a, b, cls, marker, label, tip) => {
+    const A = boxes.get(a), B = boxes.get(b); if (!A || !B) return;
+    const g = path(A, B), grp = svg('g', { class: 'cx-e ' + cls });
+    grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': `url(#${marker})` }));
+    if (label) { const t = svg('text', { x: g.mid[0], y: g.mid[1] - 6, 'text-anchor': 'middle' }); t.textContent = label.length > 24 ? label.slice(0, 23) + '…' : label; grp.append(t); }
+    if (tip) { const ti = svg('title', {}); ti.textContent = tip; grp.append(ti); }
+    edges.append(grp);
+  };
+  // inside expanded processes
+  for (const x of procs) if (x.g) for (const e of x.g.edges) {
+    const sn = x.g.nodes.find(n => n.id === e.source_id), tn = x.g.nodes.find(n => n.id === e.target_id);
+    draw('n' + e.source_id, 'n' + e.target_id, 'inner' + ((sn && sn.type === 'human_validation') || (tn && tn.type === 'human_validation') ? ' validator' : ''), 'cxArrow', '', e.label || '');
+  }
+  // process -> process: from the output node when that process is expanded, into each fed input when the other one is
+  links.forEach((L, i) => {
+    const l = L.l, a = pById.get(l.from_process_id), b = pById.get(l.to_process_id); if (!a || !b) return;
+    const cls = 'proc' + (backIdx.has(i) || l.cycle ? ' cycle' : ''), mk = backIdx.has(i) || l.cycle ? 'cxArrowC' : 'cxArrowP';
+    if (!a.g && !b.g) {
+      const lab = l.feeds.length === 1 ? (l.feeds[0].from_node_title || l.feeds[0].source_name) : plural(l.feeds.length, 'input');
+      draw(a.id, b.id, cls, mk, lab, l.feeds.map(f => (f.from_node_title || a.p.name) + ' → ' + f.source_name + (f.note ? ' (' + f.note + ')' : '')).join('\n'));
+      return;
+    }
+    for (const f of l.feeds) {
+      const from = a.g && f.from_node_id && a.g.nodes.some(n => n.id === f.from_node_id) ? 'n' + f.from_node_id : a.id;
+      const tos = b.g ? f.input_node_ids.filter(id => b.g.nodes.some(n => n.id === id)).map(id => 'n' + id) : [b.id];
+      for (const to of (tos.length ? tos : [b.id])) draw(from, to, cls, mk, from === a.id ? (f.from_node_title || '') : (to === b.id ? f.source_name : ''), (f.from_node_title || a.p.name) + ' → ' + f.source_name + (f.note ? ' (' + f.note + ')' : ''));
+    }
+  });
+  // upstream -> processes (or their inputs when expanded)
+  const intoProc = (uid, pid, nodeIds, cls) => {
+    const b = pById.get(pid); if (!b) return;
+    if (b.g) { const ids = (nodeIds || []).filter(id => b.g.nodes.some(n => n.id === id)); if (ids.length) { ids.forEach(id => draw(uid, 'n' + id, cls, 'cxArrow')); return; } }
+    draw(uid, b.id, cls, 'cxArrow');
+  };
+  for (const u of ups) {
+    if (u.kind === 'sys') for (const f of u.sy.feeds) intoProc(u.id, f.process_id, f.input_node_ids, 'up sysup');
+    else for (const q of u.x.processes) intoProc(u.id, q.process_id, q.input_node_ids, 'up shared');
+  }
+  if (showSys) for (const e of d.system_edges) draw('sys' + e.from_id, 'sys' + e.to_id, 'up sysup chainsys', 'cxArrow', '', e.method || '');
+  if (!procs.length) stage.append(h('p', { class: 'muted', style: 'padding:90px 28px', text: 'No processes yet. Use “＋ New process”.' }));
+  // zoom: fit the whole chain on first draw, then keep what the user picked
+  const avail = scroll.getBoundingClientRect();
+  if (S.chain.k == null) S.chain.k = Math.max(0.25, Math.min(1, (avail.width - 10) / W, (avail.height - 10) / H)) || 1;
+  applyChainZoom();
+}
+function applyChainZoom() {
+  const st = $('#chain .cx-stage'), sz = $('#chain .cx-sizer'); if (!st) return;
+  const k = S.chain.k || 1, W = parseFloat(st.style.width), H = parseFloat(st.style.height);
+  st.style.transform = `scale(${k})`; sz.style.width = Math.ceil(W * k) + 'px'; sz.style.height = Math.ceil(H * k) + 'px';
+  const kb = $('#chain .cx-k'); if (kb) kb.textContent = Math.round(k * 100) + '%';
+}
+function zoomChain(f) { S.chain.k = Math.max(0.2, Math.min(2, (S.chain.k || 1) * f)); applyChainZoom(); }
 
 /* ---------- ranked data inputs: which inputs feed which processes ---------- */
 const IN = { q: '', shared: false, elim: false, open: null, tab: 'list', sel: new Set(), roots: false, openSys: null, openTeams: new Set() };
