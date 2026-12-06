@@ -23,6 +23,7 @@ import flowkb_core as core
 import flowkb_insights as ins
 import flowkb_systems as sysm
 import flowkb_maturity as mat
+import flowkb_chain as chain
 
 try:  # the app still runs without the SDK; MCP is then disabled
     import mcp.types as types
@@ -98,6 +99,14 @@ SOURCE_PROPS = {
     "file_name": S("File name"), "file_location": S("File location"), "frequency": S("Frequency", core.FREQUENCIES),
     "manual_hours_month": N("Manual hours per month"), "db_target": S("Target DB table / view"),
     "priority_override": I("Priority override 0-100"), "notes": S("Notes"), "actor": ACTOR,
+    "fed_by": A("Schema 7: other process(es) this input is fed by, e.g. [{'process_id': 5, 'node_id': '<output node id>'}] "
+                "(node_id optional: an output or step of that process). On update this replaces the current list; [] clears it. "
+                "link_input_to_process adds or removes one.", {"type": "object", "properties": {
+                    "process_id": {"type": ["integer", "string"], "description": "Upstream process id (or exact name)"},
+                    "node_id": {"type": "string", "description": "Output (or step) node of that process"},
+                    "note": {"type": "string", "description": "How it arrives, e.g. 'values pasted from Results'"}}}),
+    "from_process_id": S("Schema 7 shorthand for one upstream process (id or exact name); null clears"),
+    "from_node_id": S("Schema 7 shorthand: the output (or step) node of that process"),
     "systems": A("Upstream system(s) this input is supplied from, by name (list_systems), e.g. ['SAP']. On update this "
                  "replaces the current list. Use create_system first for a new one.", {"type": "string"}),
     "extract_method": S("How the extract is produced", core.EXTRACT_METHODS),
@@ -324,6 +333,20 @@ TOOLS = [
     T("update_source_group", ins.h_update_source_group, "Rename a confirmed data-source group or change its notes.",
       {"group_id": I("Confirmed group id (canonical_id from list_source_usage)"), "name": S("Name"), "notes": S("Notes"),
        "actor": ACTOR}, ["group_id"], path=["group_id"]),
+    T("get_process_chain", chain.h_process_chain, "Process chain (schema 7): every process collapsed to one node with arrows "
+      "for process -> process dependencies (an input of B is fed by an output of A), the outputs each process offers, inputs per "
+      "process split into fed by a process / from a system / unresolved, the source systems and shared inputs upstream, and any "
+      "cycles or unlinked (orphan) processes.", {"include_eliminated": B("Count eliminated inputs")},
+      query=["include_eliminated"], body=False, read=True),
+    T("link_input_to_process", core.h_link_process_feed, "Schema 7: record that an input of one process comes from another "
+      "process: from one of its outputs (from_node_id; a step is allowed too) or from the process in general. Name the input by "
+      "source_id or input_node_id. mode add (default; again for the same upstream process updates its node / note), remove, or "
+      "replace (makes it the only upstream). An input fed by a process counts as having a known origin. A process cannot feed "
+      "its own inputs (use an edge).",
+      {"source_id": I("Data source id of the downstream input"), "input_node_id": S("Or the downstream input node id"),
+       "from_process_id": S("Upstream process id (or exact name)"), "from_node_id": S("Output (or step) node of the upstream process"),
+       "note": S("How it arrives, e.g. 'values pasted', 'external-link formula'"),
+       "mode": S("add | remove | replace", ["add", "remove", "replace"]), "actor": ACTOR}),
     T("get_process_overview", ins.h_overview, "Every process as one collapsed node with the data inputs that feed it "
       "(shared inputs appear once, linked to each process they feed), plus counts per process.",
       {"include_eliminated": B("Include eliminated sources")}, query=["include_eliminated"], body=False, read=True),
@@ -551,7 +574,9 @@ INSTRUCTIONS = (
     "then are signed off and archived. Runs store a pass / fail per period, both sides compared (node, exact file or SQL) "
     "and row-level results. Nodes carry typed links (code, input / reference / validation / output files, docs). "
     "Across processes: list_source_usage ranks the data inputs by the processes, outputs and checks they feed, "
-    "get_process_overview shows each process collapsed to one node with its inputs, system_rollup counts the input sheets per "
+    "get_process_overview shows each process collapsed to one node with its inputs, get_process_chain shows which process feeds "
+    "which (record it with link_input_to_process, or fed_by on create_source / update_source, when an input is an output of "
+    "another process), system_rollup counts the input sheets per "
     "upstream system (SAP, TM1, Cognos, a warehouse; manual vs automated), and list_mappings / "
     "find_mapping_candidates / create_mapping / attach_mapping manage reusable labelled mappings (search the library "
     "before building a new lookup; attach the stale-mapping check node as role coverage_check). "

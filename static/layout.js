@@ -185,6 +185,118 @@
     return best || { pos: {}, width: 0, height: 0, rows: o.minRows };
   }
 
-  const api = { compute, placeSystems };
+  /* Process chain (3.5.0). inp: { procs: [{id, w, h}], links: [{s, t}], upstream: [{id, w, h, col, targets: [proc ids]}], opts }
+     A process is one box (collapsed, or the frame of its expanded graph). Left to right by rank: a process sits one column right of
+     the furthest process feeding it. Links that close a loop (A feeds B feeds A) are found by a depth-first search and left out of
+     the ranking (reported in `back`, so they can be drawn as loop-backs). Processes with no links at all (orphans) sit in rows below
+     the chain. Upstream nodes (source systems, shared inputs) sit in columns left of the first rank (col -1 is next to it, -2 further
+     left), each level with the processes it feeds. Returns { pos: {id: {x, y}}, rank: {id: r}, back: [link index], orphans: [ids],
+     orphanTop, width, height } with the top-left at (pad, pad). */
+  function chain(inp) {
+    const o = Object.assign({ gapX: 90, gapY: 34, upGap: 56, orphanGap: 70, pad: 40, wrapW: 1400 }, inp.opts || {});
+    const procs = inp.procs || [], links = inp.links || [], ups = inp.upstream || [];
+    const byId = new Map(procs.map(p => [p.id, p]));
+    const succ = new Map(procs.map(p => [p.id, []])), deg = new Map(procs.map(p => [p.id, 0]));
+    links.forEach((l, i) => { if (byId.has(l.s) && byId.has(l.t) && l.s !== l.t) { succ.get(l.s).push([l.t, i]); deg.set(l.s, deg.get(l.s) + 1); deg.set(l.t, deg.get(l.t) + 1); } });
+    // depth-first search from the processes nobody feeds (then any left): an edge into the current path closes a loop
+    const back = new Set(), state = new Map();
+    const indeg = new Map(procs.map(p => [p.id, 0]));
+    links.forEach(l => { if (byId.has(l.s) && byId.has(l.t) && l.s !== l.t) indeg.set(l.t, indeg.get(l.t) + 1); });
+    const roots = procs.filter(p => indeg.get(p.id) === 0).map(p => p.id).concat(procs.map(p => p.id));
+    for (const r of roots) {
+      if (state.has(r)) continue;
+      const st = [[r, 0]]; state.set(r, 1);
+      while (st.length) {
+        const top = st[st.length - 1], [v, k] = top, out = succ.get(v);
+        if (k < out.length) {
+          top[1]++;
+          const [w, i] = out[k];
+          if (state.get(w) === 1) back.add(i);
+          else if (!state.has(w)) { state.set(w, 1); st.push([w, 0]); }
+        } else { state.set(v, 2); st.pop(); }
+      }
+    }
+    links.forEach((l, i) => { if (l.s === l.t) back.add(i); });
+    // longest path rank over the forward links
+    const rank = new Map(procs.map(p => [p.id, 0]));
+    const fwd = links.map((l, i) => [l, i]).filter(([l, i]) => !back.has(i) && byId.has(l.s) && byId.has(l.t));
+    for (let it = 0; it < procs.length + 1; it++) {
+      let changed = false;
+      for (const [l] of fwd) if (rank.get(l.t) < rank.get(l.s) + 1) { rank.set(l.t, rank.get(l.s) + 1); changed = true; }
+      if (!changed) break;
+    }
+    const orphans = procs.filter(p => deg.get(p.id) === 0).map(p => p.id);
+    const isOrphan = new Set(orphans);
+    const main = procs.filter(p => !isOrphan.has(p.id));
+    const cols = new Map();
+    for (const p of main) { const r = rank.get(p.id); if (!cols.has(r)) cols.set(r, []); cols.get(r).push(p); }
+    const order = Array.from(cols.keys()).sort((a, b) => a - b);
+    const preds = new Map(procs.map(p => [p.id, []]));
+    for (const [l] of fwd) preds.get(l.t).push(l.s);
+    const pos = {}, centre = {};
+    let x = o.pad, idx = new Map();
+    for (const r of order) {
+      const list = cols.get(r);
+      // keep the input order in the first column; later columns follow the processes that feed them
+      list.forEach((p, i) => { const ps = preds.get(p.id).filter(q => centre[q] != null); p._y = ps.length ? ps.reduce((a, q) => a + centre[q], 0) / ps.length : (idx.size ? 1e9 + i : i); });
+      list.sort((a, b) => a._y - b._y || String(a.id).localeCompare(String(b.id)));
+      const W = Math.max(...list.map(p => p.w));
+      let prev = -Infinity;
+      for (const p of list) {
+        let top = p._y >= 1e8 || r === order[0] ? prev + o.gapY : p._y - p.h / 2;
+        if (!isFinite(top)) top = o.pad;
+        if (top < prev + o.gapY) top = prev + o.gapY;
+        pos[p.id] = { x, y: top }; centre[p.id] = top + p.h / 2; prev = top + p.h; idx.set(p.id, 1);
+      }
+      if (r !== order[0]) {        // pushes only move boxes down: shift the column back up by half the average push
+        let drift = 0, n = 0; for (const p of list) if (p._y < 1e8) { drift += pos[p.id].y - (p._y - p.h / 2); n++; }
+        if (n) { drift /= n; for (const p of list) { pos[p.id].y -= drift / 2; centre[p.id] -= drift / 2; } }
+      }
+      x += W + o.gapX;
+    }
+    // orphans in rows below the chain, starting at the first process column
+    const sizeOf = id => byId.get(id) || ups.find(u => u.id === id);
+    let my2 = -Infinity, mx2 = o.pad;
+    for (const id of Object.keys(pos)) { const s = sizeOf(id); my2 = Math.max(my2, pos[id].y + s.h); mx2 = Math.max(mx2, pos[id].x + s.w); }
+    let orphanTop = null;
+    if (orphans.length) {
+      orphanTop = isFinite(my2) ? my2 + o.orphanGap : o.pad;
+      const maxW = Math.max(o.wrapW, mx2 - o.pad);
+      let ox = o.pad, oy = orphanTop, rowH = 0;
+      for (const id of orphans) {
+        const p = byId.get(id);
+        if (ox > o.pad && ox + p.w > o.pad + maxW) { ox = o.pad; oy += rowH + o.gapY; rowH = 0; }
+        pos[id] = { x: ox, y: oy }; centre[id] = oy + p.h / 2; ox += p.w + o.gapY; rowH = Math.max(rowH, p.h);
+      }
+    }
+    // upstream columns, left of the first process column, each level with the processes it feeds
+    const ucols = new Map();
+    for (const u of ups) { const c = u.col || -1; if (!ucols.has(c)) ucols.set(c, []); ucols.get(c).push(u); }
+    const ckeys = Array.from(ucols.keys()).sort((a, b) => b - a);       // -1, -2, ...
+    let ux = o.pad;
+    for (const c of ckeys) {
+      const list = ucols.get(c), W = Math.max(...list.map(u => u.w));
+      ux -= W + o.upGap;
+      for (const u of list) {
+        const ys = (u.targets || []).map(t => centre[t]).filter(v => v != null);
+        u._y = ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : 0;
+      }
+      list.sort((a, b) => a._y - b._y || String(a.id).localeCompare(String(b.id)));
+      let prev = -Infinity;
+      for (const u of list) { let top = u._y - u.h / 2; if (top < prev + 14) top = prev + 14; pos[u.id] = { x: ux, y: top }; centre[u.id] = top + u.h / 2; prev = top + u.h; }
+      let drift = 0; for (const u of list) drift += pos[u.id].y - (u._y - u.h / 2);
+      drift /= list.length; for (const u of list) { pos[u.id].y -= drift / 2; centre[u.id] -= drift / 2; }
+    }
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const id of Object.keys(pos)) { const s = sizeOf(id); x1 = Math.min(x1, pos[id].x); y1 = Math.min(y1, pos[id].y); x2 = Math.max(x2, pos[id].x + s.w); y2 = Math.max(y2, pos[id].y + s.h); }
+    if (!isFinite(x1)) { x1 = y1 = x2 = y2 = o.pad; }
+    const dx = o.pad - x1, dy = o.pad - y1;
+    for (const id of Object.keys(pos)) pos[id] = { x: Math.round(pos[id].x + dx), y: Math.round(pos[id].y + dy) };
+    const rk = {}; for (const p of procs) rk[p.id] = isOrphan.has(p.id) ? null : rank.get(p.id);
+    return { pos, rank: rk, back: Array.from(back).sort((a, b) => a - b), orphans, orphanTop: orphanTop == null ? null : Math.round(orphanTop + dy),
+             width: Math.round(x2 - x1), height: Math.round(y2 - y1) };
+  }
+
+  const api = { compute, placeSystems, chain };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.FlowLayout = api;
 })(typeof window !== 'undefined' ? window : globalThis);

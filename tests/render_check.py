@@ -3,6 +3,9 @@ Headless render check: starts the app on 127.0.0.1 against a COPY of a database,
 browser at a desktop and a phone size, and fails on any on-screen error toast, script error, or node count mismatch.
 Also checks that the page links a versioned app.js and that static files are sent with Cache-Control: no-cache,
 and that an unknown node type draws as a grey box instead of stopping the screen.
+3.5.0: also checks the process chain (toolbar Chain): every process drawn once collapsed with one arrow per process link, expanding
+one process draws its own graph inline (and the arrows reach its fed inputs), Expand all / Collapse all, and in the editor the
+upstream-process nodes (one per process feeding an input, hidden by "Upstream processes", double-click opens that process).
 
     python tests/render_check.py [--db path/to/flowkb.db] [--shots DIR] [--synthetic] [--metrics]
 
@@ -26,7 +29,7 @@ def free_port():
 
 
 MEASURE_JS = """() => { const out = []; for (const [id, el] of S.els) { if (el.hidden) continue;
-  const n = S.nodes.get(id) || (window.S && S.sysNodes && S.sysNodes.get(id)) || {}; out.push({ id, type: n.type || 'system', x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight }); } return out; }"""
+  const n = S.nodes.get(id) || (window.S && S.sysNodes && S.sysNodes.get(id)) || (S.procNodes && S.procNodes.get(id)) || {}; out.push({ id, type: n.type || 'system', x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight }); } return out; }"""
 
 
 def measure(page):
@@ -52,7 +55,7 @@ def check_layout(m):
             if q["type"] == "human_validation" and q["y"] + q["h"] > top: out.append("validation node %s is not above the flow" % q["id"])
         inputs = [q for q in r if q["type"] == "input"]
         for q in r:
-            if q["type"] == "system" and inputs and q["x"] + q["w"] > min(i["x"] for i in inputs) + 1: out.append("system node %s is not left of the inputs" % q["id"])
+            if q["type"] in ("system", "upproc") and inputs and q["x"] + q["w"] > min(i["x"] for i in inputs) + 1: out.append("%s node %s is not left of the inputs" % (q["type"], q["id"]))
     if m["h"] > m["w"] * 1.3 and len(r) > 12: out.append("graph is %d x %d: taller than wide" % (m["w"], m["h"]))
     return out[:6]
 
@@ -106,6 +109,94 @@ def check_manual(page):
       const n = S.nodes.get(sn.inputs[0]); const before = sn.y; n.y += 500; refreshNode(n.id); renderEdges(); const after = sn.y; n.y -= 500; refreshNode(n.id); renderEdges(); return [before, after] }""")
     if os.environ.get("DEBUG_LAYOUT"): print("    manual drag kept: %s; system node y before/after moving its input: %s" % (after == moved, r))
     if r and not (r[1] > r[0] + 200): bad.append("a source-system node did not follow its input (y %s -> %s)" % tuple(r))
+    return bad
+
+
+def check_chain(page, base, shots, db):
+    """The process chain: collapsed, one expanded, all expanded, collapsed again; plus upstream-process nodes in the editor.
+    Expected numbers come straight from the (copied) database."""
+    import json as _j
+    bad = []
+    c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    procs = [r[0] for r in c.execute("select id from projects order by id")]
+    live = {pid: c.execute("select count(*) from nodes where project_id=? and status not in ('archived','superseded')", (pid,)).fetchone()[0] for pid in procs}
+    has_feeds = c.execute("select name from sqlite_master where name='source_feeds'").fetchone() is not None
+    links = c.execute("select distinct f.from_project_id, s.project_id from source_feeds f join sources s on s.id=f.source_id").fetchall() if has_feeds else []
+    ups = {}
+    if has_feeds:
+        for pid, frm in c.execute("select distinct n.project_id, f.from_project_id from source_feeds f join nodes n on n.source_id=f.source_id "
+                                  "where n.type='input' and n.status not in ('archived','superseded')"):
+            ups.setdefault(pid, set()).add(frm)
+    c.close()
+    page.evaluate("localStorage.removeItem('flowkb.chain.expanded')")
+    page.goto(base + "/"); page.wait_for_selector("#nodeLayer", state="attached"); page.wait_for_timeout(900)
+    page.click("#btnChain"); page.wait_for_selector("#chain .cx-stage", timeout=10000); page.wait_for_timeout(500)
+    st = lambda: page.evaluate("""() => ({ cards: document.querySelectorAll('#chain .cx-proc').length, frames: document.querySelectorAll('#chain .cx-frame').length,
+        nodes: document.querySelectorAll('#chain .cx-node').length, plinks: document.querySelectorAll('#chain .cx-e.proc').length,
+        fed: document.querySelectorAll('#chain .cx-node.fed').length, canvas: getComputedStyle(document.querySelector('#canvas')).display })""")
+    r = st()
+    print("chain collapsed: %d process cards (db %d), %d process links (db %d)" % (r["cards"], len(procs), r["plinks"], len(links)))
+    if r["cards"] != len(procs): bad.append("chain: %d process cards, database has %d processes" % (r["cards"], len(procs)))
+    if r["plinks"] != len(links): bad.append("chain: %d process-to-process arrows, database has %d links" % (r["plinks"], len(links)))
+    if r["canvas"] != "none": bad.append("chain: the editor canvas is still showing under the chain view")
+    if shots: page.screenshot(path=os.path.join(shots, "chain-1-collapsed.png"))
+    # expand one: the downstream end of the first link (it has an input fed by another process), else the first process
+    target = links[0][1] if links else (procs[0] if procs else None)
+    if target is not None:
+        page.click("#chain .cx-proc[data-pid='%d']" % target); page.wait_for_selector("#chain .cx-frame", timeout=10000); page.wait_for_timeout(400)
+        r = st()
+        print("chain one expanded (process %d): frames %d, inner nodes %d (db %d), fed inputs %d, process arrows %d" % (target, r["frames"], r["nodes"], live[target], r["fed"], r["plinks"]))
+        if r["frames"] != 1 or r["cards"] != len(procs) - 1: bad.append("chain: expanding one process gave %d frames and %d cards" % (r["frames"], r["cards"]))
+        if r["nodes"] != live[target]: bad.append("chain: expanded process %d draws %d nodes, database has %d" % (target, r["nodes"], live[target]))
+        if links and not r["fed"]: bad.append("chain: the expanded process shows no input fed by another process")
+        if links and r["plinks"] < 1: bad.append("chain: no arrow into the expanded process")
+        if shots: page.screenshot(path=os.path.join(shots, "chain-2-one-expanded.png"))
+    page.locator("#chain .ov-head button", has_text="Expand all").click(); page.wait_for_timeout(1200)
+    r = st()
+    total = sum(live.values())
+    print("chain all expanded: frames %d, inner nodes %d (db %d), process arrows %d" % (r["frames"], r["nodes"], total, r["plinks"]))
+    if r["frames"] != len(procs) or r["cards"] != 0: bad.append("chain: Expand all gave %d frames and %d cards" % (r["frames"], r["cards"]))
+    if r["nodes"] != total: bad.append("chain: Expand all draws %d nodes, database has %d" % (r["nodes"], total))
+    if shots:
+        page.screenshot(path=os.path.join(shots, "chain-3-all-expanded.png"))
+        page.locator("#chain .cx-zoom button", has_text="＋").click(); page.wait_for_timeout(100)
+        page.screenshot(path=os.path.join(shots, "chain-3b-all-expanded-zoomed.png"))
+    # expanded state survives a reload of the view
+    page.click("#btnChain"); page.wait_for_timeout(200); page.click("#btnChain"); page.wait_for_selector("#chain .cx-stage"); page.wait_for_timeout(1000)
+    if st()["frames"] != len(procs): bad.append("chain: expanded processes were not remembered")
+    page.locator("#chain .ov-head button", has_text="Collapse all").click(); page.wait_for_timeout(400)
+    r = st()
+    if r["frames"] != 0 or r["cards"] != len(procs): bad.append("chain: Collapse all left %d frames" % r["frames"])
+    page.locator("#chain .ov-head button.primary").click(); page.wait_for_timeout(300)
+    if page.evaluate("getComputedStyle(document.querySelector('#canvas')).display") == "none": bad.append("chain: Back did not return to the editor")
+    # editor: upstream-process nodes
+    for pid, frm in sorted(ups.items()):
+        page.evaluate("id => localStorage.setItem('flowkb.lastProject', String(id))", pid)
+        page.goto(base + "/"); page.wait_for_selector("#nodeLayer .node", timeout=10000); page.wait_for_timeout(900)
+        n = page.locator("#nodeLayer .node.t-upproc:not([hidden])").count()
+        print("editor process %d: %d upstream-process nodes (db %d)" % (pid, n, len(frm)))
+        if n != len(frm): bad.append("editor process %d: %d upstream-process nodes, database says %d" % (pid, n, len(frm)))
+        page.click("#btnTidy"); page.wait_for_timeout(900)
+        lay = [m for m in check_layout(measure(page)) if "overlap" in m or "left of" in m]
+        if lay: bad.append("editor process %d after Tidy: %s" % (pid, lay[0]))
+        if shots: page.evaluate("fitView()"); page.wait_for_timeout(200); page.screenshot(path=os.path.join(shots, "editor-process-%d-upstream-nodes.png" % pid))
+        lab = page.locator("#phaseStrip label", has_text="Upstream processes")
+        if not lab.count(): bad.append("editor process %d: no Upstream processes checkbox" % pid); continue
+        lab.locator("input").click(); page.wait_for_timeout(150)
+        if page.locator("#nodeLayer .node.t-upproc:not([hidden])").count(): bad.append("editor process %d: Upstream processes off still shows them" % pid)
+        lab.locator("input").click(); page.wait_for_timeout(150)
+        up = sorted(frm)[0]
+        page.locator("#nodeLayer .node.t-upproc[data-id='proc:%d']" % up).dispatch_event("dblclick"); page.wait_for_timeout(1200)
+        now_pid = page.evaluate("S.project && S.project.id")
+        if now_pid != up: bad.append("editor process %d: double-clicking the upstream node opened %s, not %d" % (pid, now_pid, up))
+        # the input panel lists the upstream process
+        page.evaluate("id => localStorage.setItem('flowkb.lastProject', String(id))", pid)
+        page.goto(base + "/"); page.wait_for_selector("#nodeLayer .node", timeout=10000); page.wait_for_timeout(700)
+        nid = page.evaluate("() => { const n = Array.from(S.nodes.values()).find(n => n.type === 'input' && n.source_id && (S.sources.get(n.source_id).fed_by || []).length); return n && n.id }")
+        if nid:
+            page.evaluate("id => select({kind:'node', id})", nid); page.wait_for_timeout(200)
+            if not page.locator("#panel .proc-chip").count(): bad.append("editor process %d: input panel does not list the upstream process" % pid)
+            if shots: page.screenshot(path=os.path.join(shots, "editor-process-%d-input-panel.png" % pid))
     return bad
 
 
@@ -184,7 +275,7 @@ def main():
                     page.evaluate("id => localStorage.setItem('flowkb.lastProject', String(id))", pid)
                     page.goto(base + "/"); page.wait_for_selector("#nodeLayer", state="attached"); page.wait_for_timeout(1200)
                     toast = page.evaluate("(() => { const t = document.querySelector('#toast'); return t && !t.hidden && t.className === 'err' ? t.textContent : '' })()")
-                    drawn = page.locator("#nodeLayer .node:not(.t-system)").count()
+                    drawn = page.locator("#nodeLayer .node:not(.t-system):not(.t-upproc)").count()
                     panel = page.evaluate("document.querySelector('#panel').children.length")
                     tag = "%s / process %d" % (label, pid)
                     if toast: problems.append("%s: error toast: %s" % (tag, toast))
@@ -215,6 +306,11 @@ def main():
                             page.evaluate("fitView()"); page.wait_for_timeout(300)
                             page.screenshot(path=os.path.join(a.shots, "process-%d-%s-after-tidy-full.png" % (pid, label)))
                             page.set_viewport_size({"width": 1400, "height": 900})
+                # 3.5.0: the process chain, expand / collapse, upstream-process nodes (skipped against an older release)
+                if label == "desktop" and page.evaluate("typeof FlowLayout !== 'undefined' && typeof FlowLayout.chain === 'function'"):
+                    errs.clear()
+                    problems += ["%s: %s" % (label, m) for m in check_chain(page, base, a.shots, db)]
+                    if errs: problems.append("%s / chain: %s" % (label, "; ".join(errs[:3])))
                 # an unknown node type must not stop the screen
                 if procs:
                     page.evaluate("id => localStorage.setItem('flowkb.lastProject', String(id))", procs[0][0])

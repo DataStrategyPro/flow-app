@@ -395,6 +395,7 @@ def _rollup(conn, G=None, only=None, include_eliminated=True, all_systems=False)
                 "via_warehouse": [G["systems"][i]["name"] for i in via], "via_warehouse_bool": bool(via),
                 "node_ids": [n for p in x["processes"] for n in p["node_ids"]], "source_ids": [m["source_id"] for m in x["members"]],
                 "upstream_text": sorted(ups.get(x["id"], [])), "manual_hours_month": x.get("manual_hours_month") or 0,
+                "fed_by": x.get("fed_by") or [],
                 "rank": x["rank"]}
 
     def team_key(x):
@@ -447,14 +448,23 @@ def _rollup(conn, G=None, only=None, include_eliminated=True, all_systems=False)
     if only is not None:
         return {"systems": out}
     linked = [x for x in groups if x["systems"]]
-    unassigned = [x for x in groups if not x["systems"]]
+    # schema 7: an input fed by another process has a known origin (that process), so it is not "no system recorded"
+    from_proc = [x for x in groups if not x["systems"] and x.get("fed_by")]
+    unassigned = [x for x in groups if not x["systems"] and not x.get("fed_by")]
     ut, uteams, uprocs, _w, usheets = build(None, unassigned)
+    ft, _fteams, fprocs, _fw, fsheets = build(None, from_proc)
+    upstream = sorted({f["process_name"] for x in from_proc for f in x["fed_by"]}, key=str.lower)
     return {"systems": out if all_systems else [d for d in out if d["sheets"]],
             "unassigned": {"name": "No system recorded", **ut, "processes": uprocs, "processes_count": len(uprocs), "teams": uteams,
                            "left_to_migrate": ut["manual"] + ut["moving"],
                            "headline": ("%s have no upstream system recorded yet." % _plural(ut["sheets"], "input sheet")) if ut["sheets"]
                            else "Every input sheet has a system recorded."},
+            "from_processes": {"name": "Fed by another process", **ft, "processes": fprocs, "processes_count": len(fprocs),
+                               "upstream_processes": upstream, "sheet_list": fsheets,
+                               "headline": ("%s come from another process (%s)." % (_plural(ft["sheets"], "input sheet"), ", ".join(upstream)))
+                               if ft["sheets"] else "No input is recorded as coming from another process."},
             "summary": {"sheets": len(groups), "with_system": len(linked), "without_system": len(unassigned),
+                        "from_process": len(from_proc),
                         "systems_total": len(G["systems"]), "systems_used": len([d for d in out if d["sheets"]]),
                         "manual_with_system": sum(1 for x in linked if x["form_code"] in ("excel", "mixed")),
                         "manual_without_system": sum(1 for x in unassigned if x["form_code"] in ("excel", "mixed"))}}

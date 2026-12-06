@@ -32,7 +32,7 @@ def new_db():
 
 
 class SourceSystemNodes(unittest.TestCase):
-    """The graph draws one system node per system from each input's recorded systems (no new table: schema stays 6)."""
+    """The graph draws one system node per system from each input's recorded systems (no new table for system nodes)."""
 
     def test_project_payload_carries_each_inputs_systems(self):
         new_db()
@@ -48,7 +48,7 @@ class SourceSystemNodes(unittest.TestCase):
         nodes = {n["id"]: n for n in proj["nodes"]}
         for s in (a, b, c):
             self.assertEqual(nodes[s["node_id"]]["source_id"], s["id"])    # the node -> source link the graph follows
-        self.assertEqual(core.SCHEMA_VERSION, 6)
+        self.assertGreaterEqual(core.SCHEMA_VERSION, 6)   # system nodes need no table of their own (3.5.0 moved to schema 7 for process feeds)
 
     def test_systems_can_be_changed_through_the_api_and_the_tool(self):
         import mcp_server as m
@@ -79,7 +79,7 @@ class Assets(unittest.TestCase):
     def test_versions_agree_and_page_links_the_layout_script(self):
         core_src = open(os.path.join(ROOT, "flowkb_core.py")).read()
         ver = re.search(r'APP_VERSION = "([^"]+)"', core_src).group(1)
-        self.assertEqual(ver, "3.4.3")
+        self.assertEqual(ver, "3.5.0")
         self.assertIn("APP_JS_VERSION = '%s'" % ver, open(os.path.join(ROOT, "static", "app.js")).read())
         main = open(os.path.join(ROOT, "main.py")).read()
         self.assertIn('/layout.js?v={core.APP_VERSION}', main)
@@ -99,6 +99,12 @@ class LayoutScript(unittest.TestCase):
         r = subprocess.run(["node", os.path.join(HERE, "layout_test.js")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("layout tests passed", r.stdout)
+
+    def test_chain_layout_unit_tests_pass(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        r = subprocess.run(["node", os.path.join(HERE, "chain_test.js")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ class Migration(unittest.TestCase):
         core.set_db_path(v5.DB_PATH)
         r1 = core.init_db(seed=False)
         self.assertEqual(r1["from_version"], 5)
-        self.assertTrue(r1["backup"] and os.path.exists(r1["backup"]) and "pre-v6-" in os.path.basename(r1["backup"]))
+        self.assertTrue(r1["backup"] and os.path.exists(r1["backup"]) and "pre-v%d-" % core.SCHEMA_VERSION in os.path.basename(r1["backup"]))
         rep = r1["maturity"]
         self.assertEqual((rep["red"], rep["amber"], rep["green"]), (2, 2, 1))     # 'Gone' is eliminated and not counted
         self.assertEqual((rep["inferred_amber"], rep["inferred_green"]), (2, 1))
@@ -118,16 +118,16 @@ class Migration(unittest.TestCase):
         self.assertNotIn("maturity", r2)
         conn = core.connect()
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_maturity_history").fetchone()[0], nh)
-        self.assertEqual(len(glob.glob(os.path.join(d, "flowkb.pre-v6-*.db"))), 1)
-        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], "6")
+        self.assertEqual(len(glob.glob(os.path.join(d, "flowkb.pre-v%d-*.db" % core.SCHEMA_VERSION))), 1)
+        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], str(core.SCHEMA_VERSION))   # schema 6 or later (3.5.0 is schema 7)
         conn.close()
 
-    def test_fresh_database_starts_at_schema_6(self):
+    def test_fresh_database_starts_at_current_schema(self):
         new_db()
         r = core.init_db(seed=True)
         self.assertIsNone(r["from_version"])
         conn = core.connect()
-        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], "6")
+        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], str(core.SCHEMA_VERSION))   # schema 6 or later (3.5.0 is schema 7)
         n = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
         self.assertGreater(n, 0)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM sources WHERE maturity = 'red'").fetchone()[0], n)
