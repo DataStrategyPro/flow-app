@@ -93,9 +93,9 @@ class Migration(unittest.TestCase):
         core.set_db_path(path)
         rep = core.init_db(seed=True)
         self.assertEqual(rep["from_version"], 6)
-        self.assertTrue(rep["backup"] and "pre-v7" in rep["backup"] and os.path.exists(rep["backup"]))
+        self.assertTrue(rep["backup"] and "pre-v%d" % core.SCHEMA_VERSION in rep["backup"] and os.path.exists(rep["backup"]))   # v6 -> current
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], "7")
+        self.assertEqual(conn.execute("SELECT value FROM schema_info WHERE key='schema_version'").fetchone()[0], str(core.SCHEMA_VERSION))
         after = {t: conn.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in before}
         self.assertEqual(before, after)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_feeds").fetchone()[0], 0)
@@ -103,7 +103,7 @@ class Migration(unittest.TestCase):
         conn.close()
         rep2 = core.init_db(seed=True)          # second start: nothing to do, no second backup
         self.assertIsNone(rep2["backup"])
-        self.assertEqual(len(glob.glob(os.path.join(d, "flowkb.pre-v7-*.db"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(d, "flowkb.pre-v%d-*.db" % core.SCHEMA_VERSION))), 1)
 
 
 class Lineage(unittest.TestCase):
@@ -261,8 +261,8 @@ class Mcp(unittest.TestCase):
 
 class Version(unittest.TestCase):
     def test_versions_match(self):
-        self.assertEqual(core.APP_VERSION, "3.5.0")
-        self.assertEqual(core.SCHEMA_VERSION, 7)
+        self.assertEqual(core.APP_VERSION, "3.6.0")
+        self.assertEqual(core.SCHEMA_VERSION, 8)
         import re
         with open(os.path.join(ROOT, "static", "app.js")) as f:
             js = re.search(r"APP_JS_VERSION = '([^']+)'", f.read()).group(1)

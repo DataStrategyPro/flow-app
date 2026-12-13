@@ -277,7 +277,7 @@ def make_repo(root, data_root, with_check=True):
     "A minimal client repo: tools/checks, verify_template, profile_workbook, flow.project.json (and a check_demo.py runner)."
     root = Path(root)
     shutil.copytree(CHECKS, root / "tools" / "checks", ignore=shutil.ignore_patterns("__pycache__"))
-    for f in ("profile_workbook.py", "scaffold_period.py", "audit_data_root.py", "extract_mappings.py", "audit_reference_use.py"):
+    for f in ("profile_workbook.py", "scaffold_period.py", "audit_data_root.py", "extract_mappings.py", "audit_reference_use.py", "map_workbook.py"):
         shutil.copy(TPL / "tools" / f, root / "tools" / f)
     (root / "tests" / "verification").mkdir(parents=True)
     shutil.copy(TPL / "tests" / "verification" / "verify_template.py", root / "tests" / "verification" / "verify_template.py")
@@ -724,13 +724,14 @@ class NeverWriteGuard(unittest.TestCase):
         "No kit tool may open a file for writing under the data root without the guard helpers."
         import re as _re
         for f in [CHECKS / "check_common.py", CHECKS / "check_template.py", TPL / "tools" / "profile_workbook.py", TPL / "tools" / "scaffold_period.py",
+                  TPL / "tools" / "map_workbook.py",
                   TPL / "tests" / "verification" / "verify_template.py"]:
             text = f.read_text()
             for m in _re.finditer(r"(?<![\w.])open\([^)]*[\"'][wax]b?[\"']|\.write_text\(|\.write_bytes\(", text):
                 line = text[:m.start()].count("\n") + 1
                 ctx = text.splitlines()[line - 1]
                 # allowed raw writers: the helpers themselves, the no-data-root fallbacks in profile_workbook, mc.save_history behind guard_write
-                self.assertTrue(f.name in ("check_common.py", "profile_workbook.py", "check_mapping_coverage.py") or "safe_" in ctx or "cc." in ctx,
+                self.assertTrue(f.name in ("check_common.py", "profile_workbook.py", "map_workbook.py", "check_mapping_coverage.py") or "safe_" in ctx or "cc." in ctx,
                                 "%s:%d writes without the guard: %s" % (f.name, line, ctx.strip()))
 
 
@@ -1384,6 +1385,195 @@ class ReferenceIsValidationOnly(unittest.TestCase):
         for f in ("setup-client.sh", "setup-client.ps1"):
             self.assertIn("tools/extract_mappings.py", (KIT / f).read_text())
             self.assertIn("tools/audit_reference_use.py", (KIT / f).read_text())
+
+
+class WorkbookMap(unittest.TestCase):
+    """tools/map_workbook.py on a synthetic workbook with every node and edge kind (selftest/wbmap_fixture.py): sheets, a
+    VBA module, Power Queries, a pivot, an ODBC connection and an external link. Structure only: no values, no secrets."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("openpyxl not installed")
+        sys.path.insert(0, str(KIT / "selftest"))
+        sys.path.insert(0, str(TPL / "tools"))
+        import wbmap_fixture
+        import map_workbook
+        cls.fx, cls.mw = wbmap_fixture, map_workbook
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.ext = self.tmp / "Data Root"
+        self.p = self.ext / "Demo" / "202610"
+        for d in ("reference", "input", "validation"):
+            (self.p / d).mkdir(parents=True)
+        make_repo(self.repo, str(self.ext), with_check=False)
+        self.book = self.p / "reference" / "Commission Workbook 202610.xlsm"
+        self.fx.build(str(self.book))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def mapped(self):
+        import hashlib
+        before = hashlib.sha256(self.book.read_bytes()).hexdigest()
+        p = run([sys.executable, "tools/map_workbook.py", str(self.book)], self.repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(hashlib.sha256(self.book.read_bytes()).hexdigest(), before, "the reference workbook must not change")
+        out = self.p / "validation" / "workbook_map.json"
+        self.assertTrue(out.is_file() and (self.p / "validation" / "workbook_map.md").is_file(), p.stdout + p.stderr)
+        return json.loads(out.read_text()), out.read_text()
+
+    def test_one_workbook_node_with_sub_nodes_and_placeholders(self):
+        m, _ = self.mapped()
+        self.assertEqual(m["format"], "flowkb-workbook-map")
+        self.assertEqual(m["map_id"], "commission-workbook")            # the period is not part of the id
+        by = {n["key"]: n for n in m["nodes"]}
+        top = sorted(k for k, n in by.items() if n["parent"] is None)
+        self.assertEqual([k for k in top if not k.startswith("ext:")], ["workbook"])
+        self.assertEqual(set(top) - {"workbook"}, {"ext:sheet:sales", "ext:sheet:products", "ext:sheet:regions", "ext:workbook:budget 2026.xlsx",
+                                                  "ext:pq:file:sales_export.csv", "ext:pq:sql server:sqlprod01/finance_mart",
+                                                  "ext:vba:budget extract.xlsx", "ext:conn:gl-balances"})
+        self.assertTrue(all(by[k]["data"].get("placeholder") == "yes" for k in top if k != "workbook"))
+        kids = {k for k, n in by.items() if n["parent"] == "workbook"}
+        self.assertEqual({k for k in kids if k.startswith("sheet:")},
+                         {"sheet:" + s for s in ("Sales", "Products", "Regions", "Mapping", "Report", "Pivot", "PQ_Load", "GL_Extract")})
+        self.assertEqual({k for k in kids if not k.startswith("sheet:")},
+                         {"pq:SalesCsv", "pq:Product Master", "pq:SalesPQ", "vba:Module1"})
+        roles = {k[6:]: by[k]["data"]["role"] for k in kids if k.startswith("sheet:")}
+        self.assertEqual((roles["Sales"], roles["Products"], roles["Regions"], roles["Mapping"], roles["Report"], roles["Pivot"]),
+                         ("input", "input", "input", "mapping", "report", "pivot"))
+        self.assertEqual({by["sheet:" + s]["type"] for s in ("Sales", "Products", "Regions")}, {"input"})
+        self.assertEqual(by["sheet:Report"]["type"], "output")
+        for k in ("ext:sheet:sales", "ext:sheet:products", "ext:sheet:regions", "ext:workbook:budget 2026.xlsx",
+                  "ext:pq:sql server:sqlprod01/finance_mart", "ext:vba:budget extract.xlsx"):
+            self.assertIn(k, by)
+            for f in ("source_system", "owner", "how_obtained", "refresh", "format"):
+                self.assertIn(f, by[k]["data"])
+        conn = [n for k, n in by.items() if k.startswith("ext:conn:")][0]
+        self.assertEqual((conn["data"]["server"], conn["data"]["database"]), ("FinanceDW", "gl_mart"))
+        self.assertEqual(conn["data"]["table_name"], "gl.accounts, gl.balances")
+        self.assertEqual(by["pq:SalesPQ"]["data"]["load_to"], "PQ_Load (table SalesPQ)")
+        self.assertEqual(by["pq:SalesPQ"]["data"]["group_by"], "Region, Category")
+        self.assertEqual(by["vba:Module1"]["data"]["procedures"], "RefreshReport")
+        self.assertIn("INDIRECT", by["sheet:Mapping"]["data"]["dynamic_references"])
+        self.assertTrue(any("INDIRECT" in w for w in m["warnings"]))
+
+    @staticmethod
+    def flows(m):
+        "{(source, target, mechanism): flow} over every edge's data.flows (Flow keeps one edge per pair of nodes)."
+        return {(e["source"], e["target"], f["mechanism"]): dict(f, label=e["label"]) for e in m["edges"] for f in e["data"]["flows"]}
+
+    def test_edges_carry_mechanism_keys_and_columns(self):
+        m, _ = self.mapped()
+        E = {k: {"data": v, "label": v["label"]} for k, v in self.flows(m).items()}
+        pairs = [(e["source"], e["target"]) for e in m["edges"]]
+        self.assertEqual(len(pairs), len(set(pairs)), "one Flow edge per pair of nodes")
+        two = [e for e in m["edges"] if (e["source"], e["target"]) == ("sheet:Products", "sheet:Mapping")][0]
+        self.assertEqual(two["data"]["mechanism"], "VLOOKUP + XLOOKUP")
+        self.assertEqual(two["data"]["formula_count"], 12)
+        v = E[("sheet:Products", "sheet:Mapping", "VLOOKUP")]["data"]
+        self.assertEqual((v["formula_count"], v["keys"], v["returned_columns"]), (6, [{"lookup_value": "Product Code", "match_on": "Product Code"}], ["Category"]))
+        self.assertIn("=VLOOKUP(B2,Products!$A$2:$C$4,#,FALSE)", v["example"])
+        im = E[("sheet:Regions", "sheet:Mapping", "INDEX/MATCH")]["data"]
+        self.assertEqual((im["keys"][0]["lookup_value"], im["keys"][0]["match_on"], im["returned_columns"]), ("Region Code (Sales)", "Region Code", ["Region Name"]))
+        x = E[("sheet:Products", "sheet:Mapping", "XLOOKUP")]["data"]
+        self.assertEqual((x["keys"][0]["match_on"], x["returned_columns"]), ("Product Code", ["Rate"]))
+        s = E[("sheet:Mapping", "sheet:Report", "SUMIFS")]
+        self.assertEqual(s["data"]["criteria"], [{"criteria_column": "Category", "matched_to": "Category"},
+                                                 {"criteria_column": "Region", "matched_to": 'text "North"'}])
+        self.assertEqual(s["data"]["aggregated_columns"], ["Amount"])
+        self.assertTrue(s["label"].startswith("SUMIFS by Category, Region (3) + COUNTIFS by Category (3)"), s["label"])
+        self.assertEqual(E[("sheet:Mapping", "sheet:Report", "COUNTIFS")]["data"]["formula_count"], 3)
+        pv = E[("sheet:Mapping", "sheet:Pivot", "pivot table")]["data"]
+        self.assertEqual((pv["keys"], pv["aggregated_columns"]), ([{"row_field": "Region"}, {"column_field": "Category"}], ["Sum of Amount"]))
+        mg = E[("pq:Product Master", "pq:SalesPQ", "Power Query merge")]["data"]
+        self.assertEqual(mg["keys"], [{"left_key": "ProductCode", "right_key": "product_code"}])
+        self.assertIn(("pq:SalesCsv", "pq:SalesPQ", "Power Query merge"), E)
+        self.assertIn(("pq:SalesPQ", "sheet:PQ_Load", "Power Query load"), E)
+        self.assertIn(("ext:pq:file:sales_export.csv", "pq:SalesCsv", "Power Query source"), E)
+        self.assertIn(("sheet:Mapping", "vba:Module1", "VBA reads"), E)
+        self.assertIn(("vba:Module1", "sheet:Report", "VBA writes"), E)
+        self.assertIn(("vba:Module1", "sheet:Pivot", "VBA refreshes"), E)
+        self.assertIn(("ext:workbook:budget 2026.xlsx", "sheet:Mapping", "reference"), E)
+        self.assertIn(("sheet:Sales", "sheet:Mapping", "reference"), E)
+        conn = [k for k in E if k[0].startswith("ext:conn:") and k[1] == "sheet:GL_Extract"]
+        self.assertEqual(len(conn), 1)
+        for k in {e["source"] for e in m["edges"] if e["source"].startswith("ext:")}:
+            self.assertIn((k, "workbook", "external source"), E, k)      # every placeholder also feeds the workbook node
+        self.assertEqual(len(E), sum(len(e["data"]["flows"]) for e in m["edges"]), "one flow per node pair and mechanism")
+
+    def test_structure_only_no_values_or_secrets(self):
+        m, text = self.mapped()
+        for bad in ("not-a-real-secret", "reporting", "PWD", "UID=", "0.05", "0.1", "1.15", "65001", "INV-001", "North\"", "Hardware\"",
+                    "C:\\\\Exports", "\\\\server"):
+            self.assertNotIn(bad, text, bad)
+        import re as _re
+        examples = [f["example"] for f in self.flows(m).values() if f.get("example")]
+        self.assertTrue(examples)
+        for ex in examples:      # once cell addresses are taken out, no digit is left: every literal number is '#'
+            self.assertNotRegex(_re.sub(r"\[[^\]]*\]|\$?[A-Z]{1,3}\$?\d+", "", ex), r"\d", ex)
+        a = self.mw.formula_flows(self.mw.Book(self.book), "Mapping", "=Sales!D2*1.15")[1]["example"]
+        self.assertEqual(a, "=Sales!D2*#")
+
+    def test_vba_reader_without_oletools(self):
+        import zipfile
+        bin_ = zipfile.ZipFile(self.book).read("xl/vbaProject.bin")
+        mods = self.mw.read_vba_project(bin_)
+        self.assertEqual([n for n, _ in mods], ["Module1"])
+        self.assertIn('Set ws = Worksheets("Report")', mods[0][1])
+        try:
+            from oletools.olevba import VBA_Parser
+        except ImportError:
+            return
+        vp = VBA_Parser(str(self.book))
+        ole = [(Path(f).stem, c) for (_a, _b, f, c) in vp.extract_macros()]
+        vp.close()
+        norm = lambda c: "\n".join(l for l in c.replace("\r\n", "\n").split("\n") if not l.startswith("Attribute ")).strip()
+        self.assertEqual(ole[0][0], "Module1")
+        self.assertEqual(norm(ole[0][1]), norm(mods[0][1]))
+
+    def test_refuses_to_write_outside_validation_and_has_a_selftest(self):
+        for bad in (self.p / "reference", self.p / "input"):
+            p = run([sys.executable, "tools/map_workbook.py", str(self.book), "--out", str(bad)], self.repo)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("Refusing to write", p.stderr)
+        self.assertEqual(sorted(x.name for x in (self.p / "reference").iterdir()), [self.book.name])
+        p = run([sys.executable, "tools/map_workbook.py", "--selftest"], self.repo)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("selftest: ok", p.stdout)
+
+    def test_mock_style_workbook_without_extras(self):
+        "A plain workbook (no VBA, no queries): inputs -> mapping -> report, a placeholder per input sheet."
+        import openpyxl
+        wb = openpyxl.Workbook()
+        a = wb.active
+        a.title = "Txns"
+        a.append(["Rep", "Code", "Amount"])
+        a.append(["R1", "C1", 5])
+        b = wb.create_sheet("Codes")
+        b.append(["Code", "Group"])
+        b.append(["C1", "G1"])
+        c = wb.create_sheet("Calc")
+        c.append(["Rep", "Group", "Amount"])
+        c.append(["=Txns!A2", "=VLOOKUP(Txns!B2,Codes!A:B,2,0)", "=Txns!C2"])
+        d = wb.create_sheet("Summary")
+        d.append(["Group", "Total"])
+        d.append(["G1", "=SUMIFS(Calc!C:C,Calc!B:B,A2)"])
+        f = self.p / "reference" / "Plain.xlsx"
+        wb.save(str(f))
+        m = self.mw.build_map(f)
+        by = {n["key"]: n for n in m["nodes"]}
+        self.assertEqual(sorted(k for k in by if by[k]["parent"] is None), ["ext:sheet:codes", "ext:sheet:txns", "workbook"])
+        self.assertEqual(by["sheet:Codes"]["data"].get("input_kind"), "lookup table")
+        E = self.flows(m)
+        self.assertEqual(E[("sheet:Codes", "sheet:Calc", "VLOOKUP")]["keys"], [{"lookup_value": "Code (Txns)", "match_on": "Code"}])
+        self.assertEqual(E[("sheet:Calc", "sheet:Summary", "SUMIFS")]["criteria"], [{"criteria_column": "Group", "matched_to": "Group"}])
 
 
 if __name__ == "__main__":

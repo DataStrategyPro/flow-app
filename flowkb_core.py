@@ -18,7 +18,7 @@ import threading
 import uuid
 
 APP_NAME = "Flow KB"
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.6.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")          # local SQLite database lives here
 DB_PATH = os.environ.get("FLOWKB_DB") or os.path.join(DATA_DIR, "flowkb.db")
@@ -359,17 +359,21 @@ KEY_COLUMNS = ["source_system", "owner", "format", "refresh", "performed_by", "t
 # --------------------------------------------------------------------------
 # SQLite schema (version 2)
 # --------------------------------------------------------------------------
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 V1_NODE_COLS = ["id", "project_id", "type", "title", "x", "y", "data"] + KEY_COLUMNS + ["created_at", "updated_at"]
 # Relationship columns on nodes (point at another node, or at a source row)
 NODE_REF_COLS = ["source_id", "replaces_node_id", "verifies_node_id", "compares_node_id", "against_node_id",
-                 "signed_off_by_node_id"]
+                 "signed_off_by_node_id", "parent_node_id"]
 NODE_SCALAR_COLS = ["verifies_target", "tolerance", "against_ref", "status", "phase_from", "phase_to",
                     "signed_off_by", "signed_off_at", "archived_at"]
 NODE_EXTRA_COLS = NODE_REF_COLS + NODE_SCALAR_COLS
 # Settable with PATCH /api/nodes/{id}. status / sign-off / archive change only through the lifecycle endpoints.
 NODE_EDITABLE_COLS = ["source_id", "replaces_node_id", "verifies_node_id", "verifies_target", "tolerance",
-                      "compares_node_id", "against_node_id", "against_ref", "phase_from", "phase_to"]
+                      "compares_node_id", "against_node_id", "against_ref", "phase_from", "phase_to", "parent_node_id"]
+# Schema 8: drill-down. A node with parent_node_id is a sub-node of that node (e.g. the sheets, VBA modules and Power
+# Queries inside one Excel workbook node). The top level of a process shows nodes without a parent; opening a node
+# shows its children. Edges may carry structured `data` (e.g. lookup keys of a VLOOKUP / SUMIFS / pivot flow).
+EDGE_DATA_MAX = 20000      # bytes of JSON per edge
 
 
 def _sql_list(vals):
@@ -408,6 +412,8 @@ def nodes_table_sql(name):
     signed_off_by_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
     signed_off_at  TEXT,
     archived_at    TEXT,
+    -- schema 8: drill-down (sub-node of another node; the parent going away lifts it to the top level)
+    parent_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL
 );""".format(name=name, types=_sql_list(NODE_TYPES), statuses=_sql_list(NODE_STATUSES), phases=_sql_list(PHASES))
@@ -548,6 +554,7 @@ CREATE TABLE IF NOT EXISTS edges (
     source_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     target_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     label       TEXT NOT NULL DEFAULT '',
+    data        TEXT NOT NULL DEFAULT '{}',          -- schema 8: JSON, e.g. mechanism, lookup keys, formula count
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -634,6 +641,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_nodes_source ON nodes(source_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_verifies ON nodes(verifies_node_id);
 CREATE INDEX IF NOT EXISTS idx_edges_project ON edges(project_id);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_node_id);
 CREATE INDEX IF NOT EXISTS idx_sources_project ON sources(project_id, source_kind);
 CREATE INDEX IF NOT EXISTS idx_delivery_node ON delivery_recipients(node_id);
 CREATE INDEX IF NOT EXISTS idx_runs_node ON check_runs(node_id, period);
@@ -881,6 +889,10 @@ def ensure_schema(conn):
         report["validators_converted"] = conn.execute("SELECT COUNT(*) FROM nodes WHERE type='validator'").fetchone()[0]
         _rebuild_nodes_v2(conn)
         report["rebuilt_nodes"] = True
+    if "parent_node_id" not in _cols(conn, "nodes"):          # schema 8: drill-down sub-nodes
+        conn.execute("ALTER TABLE nodes ADD COLUMN parent_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL")
+    if "data" not in _cols(conn, "edges"):                    # schema 8: structured edge data
+        conn.execute("ALTER TABLE edges ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
     rcols = _cols(conn, "check_runs")
     for c, typ in RUN_EXTRA_COLS:
         if c not in rcols:
@@ -975,7 +987,36 @@ def node_dict(row):
 def edge_dict(row):
     return {"id": row["id"], "project_id": row["project_id"], "source_id": row["source_id"],
             "target_id": row["target_id"], "label": row["label"],
+            "data": loads(row["data"], {}) if "data" in row.keys() else {},
             "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+
+def clean_edge_data(data):
+    """Edge data (schema 8): a JSON object of structure facts about the flow (mechanism, lookup keys, columns, counts).
+    Unlike node data, values may be lists / objects. Keys starting with '_' and null values are dropped; credentials are
+    refused anywhere in it."""
+    if data in (None, ""):
+        return {}
+    if isinstance(data, str):
+        data = loads(data, None)
+    if not isinstance(data, dict):
+        raise ApiError(400, "edge data must be a JSON object")
+    out = {k: v for k, v in data.items() if isinstance(k, str) and not k.startswith("_") and v is not None}
+    text = json.dumps(out, ensure_ascii=False)
+    if len(text.encode("utf8")) > EDGE_DATA_MAX:
+        raise ApiError(400, "edge data is larger than %d bytes: keep examples short" % EDGE_DATA_MAX)
+
+    def strings(v):
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, dict):
+            for x in v.values():
+                yield from strings(x)
+        elif isinstance(v, list):
+            for x in v:
+                yield from strings(x)
+    reject_credentials(list(strings(out)), "Edge data", strict=True)
+    return out
 
 
 def row_dict(row):
@@ -1049,7 +1090,7 @@ def insert_node(conn, pid, ntype, title="", x=0, y=0, data=None, nid=None, field
     return nid
 
 
-def insert_edge(conn, pid, source_id, target_id, label="", eid=None):
+def insert_edge(conn, pid, source_id, target_id, label="", eid=None, data=None):
     if source_id == target_id:
         raise ApiError(400, "An edge cannot connect a node to itself")
     for nid in (source_id, target_id):
@@ -1062,8 +1103,9 @@ def insert_edge(conn, pid, source_id, target_id, label="", eid=None):
         raise ApiError(409, "Those nodes are already connected")
     eid = eid or new_id()
     ts = now()
-    conn.execute("INSERT INTO edges(id, project_id, source_id, target_id, label, created_at, updated_at) "
-                 "VALUES (?,?,?,?,?,?,?)", (eid, pid, source_id, target_id, label or "", ts, ts))
+    conn.execute("INSERT INTO edges(id, project_id, source_id, target_id, label, data, created_at, updated_at) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (eid, pid, source_id, target_id, label or "",
+                                              json.dumps(clean_edge_data(data), ensure_ascii=False), ts, ts))
     return eid
 
 
@@ -1536,6 +1578,19 @@ def get_source_row(conn, sid):
     return row
 
 
+def check_no_parent_cycle(conn, nid, parent):
+    "A node may not sit (directly or further down) inside itself."
+    seen, cur = set(), parent
+    while cur:
+        if cur == nid:
+            raise ApiError(400, "parent_node_id: a node cannot sit inside itself or one of its own sub-nodes")
+        if cur in seen:
+            break
+        seen.add(cur)
+        r = conn.execute("SELECT parent_node_id FROM nodes WHERE id=?", (cur,)).fetchone()
+        cur = r["parent_node_id"] if r else None
+
+
 def check_node_ref(conn, pid, nid, types=None, label="node", not_id=None):
     "Validate that `nid` is a node in process `pid` (optionally of given types). Returns the id or None."
     if nid in (None, ""):
@@ -1866,7 +1921,7 @@ def copy_graph(conn, nodes, edges, dst_pid, mode="full", dx=0, dy=0, sources=Non
         s, t = idmap.get(e.get("source_id")), idmap.get(e.get("target_id"))
         if s and t and s != t:
             try:
-                insert_edge(conn, dst_pid, s, t, e.get("label") or "")
+                insert_edge(conn, dst_pid, s, t, e.get("label") or "", data=e.get("data") or None)
                 count += 1
             except ApiError:
                 pass
@@ -2471,7 +2526,26 @@ MM_CLASSES = {"input": "fill:#dbeafe,stroke:#2563eb,color:#1e3a8a",
               "delivery": "fill:#ccfbf1,stroke:#0f766e,color:#134e4a"}
 
 
-def to_mermaid(nodes, edges, direction="LR", include_retired=False):
+def scope_graph(nodes, edges, parent=None):
+    """One drill-down level (schema 8): the children of `parent` (top level when None), plus the nodes outside that level
+    that connect straight to them (e.g. a source-system placeholder feeding a sheet), and the edges between those."""
+    kids = {n["id"] for n in nodes if (n.get("parent_node_id") or None) == (parent or None) and n["id"] != parent}
+    ctx = set()
+    if parent:
+        for e in edges:
+            if e["target_id"] in kids and e["source_id"] not in kids and e["source_id"] != parent:
+                ctx.add(e["source_id"])
+            if e["source_id"] in kids and e["target_id"] not in kids and e["target_id"] != parent:
+                ctx.add(e["target_id"])
+    keep = kids | ctx
+    return ([n for n in nodes if n["id"] in keep],
+            [e for e in edges if e["source_id"] in keep and e["target_id"] in keep
+             and not (e["source_id"] in ctx and e["target_id"] in ctx)])
+
+
+def to_mermaid(nodes, edges, direction="LR", include_retired=False, parent=None, all_levels=False):
+    if not all_levels:
+        nodes, edges = scope_graph(nodes, edges, parent)
     nodes = [dict(n, type=norm_type(n["type"])) for n in nodes]
     if not include_retired:
         nodes = [n for n in nodes if n.get("status", "active") not in RETIRED_STATUSES]
@@ -3078,6 +3152,10 @@ def node_fields_from_body(conn, pid, ntype, b, nid=None, current=None):
             v = v or None
         elif c in ("compares_node_id", "against_node_id"):
             v = check_node_ref(conn, pid, v, None, c, not_id=nid)
+        elif c == "parent_node_id":
+            v = check_node_ref(conn, pid, v, None, c, not_id=nid)
+            if v and nid:
+                check_no_parent_cycle(conn, nid, v)
         elif c == "tolerance":
             if v in (None, ""):
                 v = None
@@ -3240,7 +3318,7 @@ def h_create_edge(conn, g, q, b):
     pid = int(g[0])
     get_project_row(conn, pid)
     b = b or {}
-    eid = insert_edge(conn, pid, b.get("source_id"), b.get("target_id"), b.get("label") or "")
+    eid = insert_edge(conn, pid, b.get("source_id"), b.get("target_id"), b.get("label") or "", data=b.get("data"))
     touch_project(conn, pid)
     actor = actor_of(q, b)
     if actor != "user":
@@ -3257,10 +3335,31 @@ def get_edge_row(conn, eid):
 
 
 def h_update_edge(conn, g, q, b):
+    "Change an edge's label and/or data (data is merged unless replace_data is true; a key set to null is removed)."
     row = get_edge_row(conn, g[0])
     b = b or {}
-    conn.execute("UPDATE edges SET label=?, updated_at=? WHERE id=?", (b.get("label", row["label"]) or "", now(), row["id"]))
+    data = loads(row["data"], {}) if "data" in row.keys() else {}
+    if "data" in b:
+        new = b.get("data") or {}
+        if isinstance(new, str):
+            new = loads(new, None)
+        if not isinstance(new, dict):
+            raise ApiError(400, "edge data must be a JSON object")
+        if b.get("replace_data"):
+            data = {}
+        for k, v in new.items():
+            if v is None:
+                data.pop(k, None)
+            else:
+                data[k] = v
+        data = clean_edge_data(data)
+    conn.execute("UPDATE edges SET label=?, data=?, updated_at=? WHERE id=?",
+                 (b.get("label", row["label"]) or "", json.dumps(data, ensure_ascii=False), now(), row["id"]))
     touch_project(conn, row["project_id"])
+    actor = actor_of(q, b)
+    if actor != "user":
+        log_event(conn, row["project_id"], "edge_updated", actor,
+                  detail={"edge_id": row["id"], "fields": sorted(k for k in b if k not in ("actor", "replace_data"))})
     return edge_dict(get_edge_row(conn, row["id"]))
 
 
@@ -3273,6 +3372,217 @@ def h_delete_edge(conn, g, q, b):
         log_event(conn, row["project_id"], "edge_deleted", actor,
                   detail={"edge_id": row["id"], "source_id": row["source_id"], "target_id": row["target_id"]})
     return {"deleted": row["id"]}
+
+
+# --------------------------------------------------------------------------
+# Workbook map (schema 8): one Excel workbook as a drill-down node
+# --------------------------------------------------------------------------
+WBMAP_FORMAT = "flowkb-workbook-map"
+# Fields people fill in from documentation (placeholders for source systems): a re-run never overwrites them once set.
+WBMAP_DOC_FIELDS = ("source_system", "owner", "how_obtained", "refresh", "format", "access", "notes", "description",
+                    "performed_by", "time_taken", "manual", "business_rules", "risk", "consumers", "location",
+                    "frequency", "effort", "pain_points", "downstream", "platform", "server", "database", "table_name",
+                    "sql", "file_path", "sheet")
+
+
+def _wbmap_nodes(conn, pid, map_id):
+    rows = conn.execute("SELECT * FROM nodes WHERE project_id=? AND json_extract(data, '$.map_id') = ?",
+                        (pid, map_id)).fetchall()
+    return {loads(r["data"], {}).get("map_key"): r for r in rows}
+
+
+def h_apply_workbook_map(conn, g, q, b):
+    """Create or update the drill-down graph of one Excel workbook from tools/map_workbook.py output. Idempotent: nodes
+    are matched on data.map_id + data.map_key, edges on their two nodes. A re-run updates what the mapper owns
+    (kind, structure facts, parent, edge data) and never overwrites fields a person or the documentation step filled in,
+    never moves nodes, never changes a node's type and never deletes: nodes or edges missing from the new map are
+    flagged stale. dry_run=true reports the plan and writes nothing."""
+    pid = int(g[0])
+    get_project_row(conn, pid)
+    b = b or {}
+    m = b.get("map") if isinstance(b.get("map"), dict) else b
+    if isinstance(b.get("map"), str):
+        m = loads(b["map"], None)
+    if not isinstance(m, dict) or m.get("format") != WBMAP_FORMAT:
+        raise ApiError(400, "map must be the JSON object written by tools/map_workbook.py (format %r)" % WBMAP_FORMAT)
+    map_id = _opt_str(m.get("map_id"))
+    nodes, edges = m.get("nodes") or [], m.get("edges") or []
+    if not map_id or not isinstance(nodes, list) or not isinstance(edges, list):
+        raise ApiError(400, "map needs map_id, nodes[] and edges[]")
+    keys = [str((n or {}).get("key") or "") for n in nodes]
+    if "" in keys or len(set(keys)) != len(keys):
+        raise ApiError(400, "every map node needs a unique key")
+    by_key = {str(n["key"]): n for n in nodes}
+    for n in nodes:
+        if n.get("parent") not in (None, "") and str(n["parent"]) not in by_key:
+            raise ApiError(400, "node %s: parent %s is not in the map" % (n["key"], n["parent"]))
+        if norm_type(n.get("type")) not in NODE_TYPES:
+            raise ApiError(400, "node %s: unknown type %r" % (n["key"], n.get("type")))
+    # parents before children
+    order, placed = [], set()
+
+    def place(k, depth=0):
+        if k in placed:
+            return
+        if depth > len(nodes):
+            raise ApiError(400, "map parents form a cycle at %s" % k)
+        par = by_key[k].get("parent")
+        if par:
+            place(str(par), depth + 1)
+        placed.add(k)
+        order.append(k)
+    for k in keys:
+        place(k)
+    dry = bool(b.get("dry_run"))
+    actor = actor_of(q, b)
+    rep = {"map_id": map_id, "dry_run": dry, "created": [], "updated": [], "unchanged": [], "stale": [],
+           "type_conflicts": [], "edges_created": 0, "edges_updated": 0, "edges_unchanged": 0, "edges_stale": 0,
+           "nodes": {}}
+    adopt = b.get("adopt") or {}
+    if not isinstance(adopt, dict):
+        raise ApiError(400, "adopt must be an object {map_key: existing node id}")
+    rep["adopted"] = []
+    conn.execute("SAVEPOINT wbmap")
+    try:
+        existing = _wbmap_nodes(conn, pid, map_id)
+        # Adopt nodes the process already has for these sheets (e.g. inputs from an earlier decomposition) instead of
+        # creating duplicates: explicit adopt {map_key: node_id}, or an unmapped input whose data.sheet is that sheet.
+        free = [r for r in conn.execute("SELECT * FROM nodes WHERE project_id=? AND (json_extract(data, '$.map_id') IS NULL "
+                                        "OR json_extract(data, '$.map_id') = '')", (pid,)).fetchall()]
+        by_id = {r["id"]: r for r in free}
+        taken = set()
+        for k, nid in adopt.items():
+            if k not in by_key:
+                raise ApiError(400, "adopt: %s is not a key in the map" % k)
+            if nid not in by_id:
+                raise ApiError(400, "adopt: node %s is not an unmapped node of process %s" % (nid, pid))
+            if k in existing:
+                raise ApiError(400, "adopt: %s is already mapped to node %s" % (k, existing[k]["id"]))
+            if nid in taken:
+                raise ApiError(400, "adopt: node %s is given twice" % nid)
+            taken.add(nid)
+        for k in order:
+            if k in existing:
+                continue
+            row = by_id.get(adopt.get(k))
+            if row is None and (by_key[k].get("data") or {}).get("kind") == "sheet":
+                sheet = (by_key[k].get("data") or {}).get("sheet")
+                cands = [r for r in free if r["id"] not in taken and r["type"] == norm_type(by_key[k]["type"])
+                         and sheet and loads(r["data"], {}).get("sheet") == sheet]
+                row = cands[0] if len(cands) == 1 else None
+            if row is not None:
+                taken.add(row["id"])
+                existing[k] = row
+                rep["adopted"].append({"key": k, "node_id": row["id"], "title": row["title"]})
+        ids = {}
+        for k in order:
+            n = by_key[k]
+            ntype = norm_type(n["type"])
+            mdata = clean_data(dict(n.get("data") or {}, map_id=map_id, map_key=k))
+            check_node_data_credentials(mdata)
+            title = str(n.get("title") or k)[:200]
+            reject_credentials([title], "Title", strict=True)
+            parent = ids.get(str(n["parent"])) if n.get("parent") else None
+            row = existing.get(k)
+            if row is None:
+                nid = insert_node(conn, pid, ntype, title, n.get("x") or 0, n.get("y") or 0,
+                                  dict(mdata, map_title=title), fields={"parent_node_id": parent} if parent else None)
+                ids[k] = nid
+                rep["created"].append(k)
+                if actor != "user":
+                    log_event(conn, pid, "node_created", actor, node_id=nid,
+                              detail={"type": ntype, "title": title, "workbook_map": map_id})
+                continue
+            ids[k] = row["id"]
+            data = loads(row["data"], {})
+            before = dict(data)
+            for dk, dv in mdata.items():
+                if dk in WBMAP_DOC_FIELDS and str(data.get(dk) or "").strip():
+                    continue                     # filled in by a person / the documentation step: keep it
+                data[dk] = dv
+            data.pop("map_stale", None)
+            new_title = row["title"]
+            if "map_title" in before and row["title"] == before["map_title"] and title != row["title"]:
+                new_title = title                # the mapper's own title changed and nobody renamed the node
+            data["map_title"] = title if new_title == title else before.get("map_title", title)
+            if ntype != row["type"]:
+                rep["type_conflicts"].append({"key": k, "node_id": row["id"], "in_flow": row["type"], "in_map": ntype})
+            changed = data != before or new_title != row["title"] or (row["parent_node_id"] or None) != parent
+            if parent:
+                check_no_parent_cycle(conn, row["id"], parent)
+            if changed:
+                conn.execute("UPDATE nodes SET title=?, data=?, %s, parent_node_id=?, updated_at=? WHERE id=?"
+                             % ", ".join("%s = ?" % c for c in KEY_COLUMNS),
+                             [new_title, json.dumps(data)] + key_values(data) + [parent, now(), row["id"]])
+                rep["updated"].append(k)
+                if actor != "user":
+                    log_event(conn, pid, "node_updated", actor, node_id=row["id"],
+                              detail={"title": new_title, "fields": ["workbook_map"], "type": row["type"]})
+            else:
+                rep["unchanged"].append(k)
+        for k, row in existing.items():
+            if k not in by_key:
+                data = loads(row["data"], {})
+                rep["stale"].append(k)
+                if data.get("map_stale") != "yes":
+                    data["map_stale"] = "yes"
+                    conn.execute("UPDATE nodes SET data=?, updated_at=? WHERE id=?", (json.dumps(data), now(), row["id"]))
+        # edges
+        want = {}
+        for e in edges:
+            s, t = ids.get(str(e.get("source") or "")), ids.get(str(e.get("target") or ""))
+            if not s or not t:
+                raise ApiError(400, "edge %s -> %s: both ends must be map nodes" % (e.get("source"), e.get("target")))
+            if s == t:
+                continue
+            if (s, t) in want:
+                raise ApiError(400, "two map edges join %s -> %s: Flow keeps one edge per pair of nodes (put the "
+                                    "mechanisms in that edge's data.flows)" % (e.get("source"), e.get("target")))
+            want[(s, t)] = e
+        mine = set(ids.values()) | {r["id"] for r in existing.values()}
+        cur = {(r["source_id"], r["target_id"]): r for r in conn.execute(
+            "SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()}
+        for (s, t), e in want.items():
+            edata = clean_edge_data(dict(e.get("data") or {}, map_id=map_id))
+            label = str(e.get("label") or "")[:200]
+            row = cur.get((s, t))
+            if row is None:
+                insert_edge(conn, pid, s, t, label, data=dict(edata, map_label=label))
+                rep["edges_created"] += 1
+                continue
+            old = loads(row["data"], {})
+            keep_label = row["label"] if row["label"] not in ("", old.get("map_label", "")) else label
+            edata["map_label"] = label
+            if old == edata and keep_label == row["label"]:
+                rep["edges_unchanged"] += 1
+                continue
+            conn.execute("UPDATE edges SET label=?, data=?, updated_at=? WHERE id=?",
+                         (keep_label, json.dumps(edata, ensure_ascii=False), now(), row["id"]))
+            rep["edges_updated"] += 1
+        for (s, t), row in cur.items():
+            old = loads(row["data"], {})
+            if old.get("map_id") == map_id and (s, t) not in want and s in mine and t in mine:
+                rep["edges_stale"] += 1
+                if not old.get("stale"):
+                    old["stale"] = True
+                    conn.execute("UPDATE edges SET data=?, updated_at=? WHERE id=?",
+                                 (json.dumps(old, ensure_ascii=False), now(), row["id"]))
+        rep["nodes"] = ids
+        if dry:
+            conn.execute("ROLLBACK TO wbmap")
+            rep["nodes"] = {k: v for k, v in ids.items() if k in existing}
+        else:
+            touch_project(conn, pid)
+            if actor != "user":
+                log_event(conn, pid, "workbook_mapped", actor, detail={
+                    "map_id": map_id, "created": len(rep["created"]), "updated": len(rep["updated"]),
+                    "stale": len(rep["stale"]), "edges_created": rep["edges_created"]})
+        conn.execute("RELEASE wbmap")
+    except Exception:
+        conn.execute("ROLLBACK TO wbmap")
+        conn.execute("RELEASE wbmap")
+        raise
+    return rep
 
 
 def slug(s):
@@ -3292,7 +3602,10 @@ def h_export(conn, g, q, b):
         direction = (q.get("direction") or ["LR"])[0].upper()
         direction = direction if direction in ("LR", "TB", "TD", "RL", "BT") else "LR"
         retired = (q.get("include_retired") or ["0"])[0] in ("1", "true", "yes")
-        return Raw(to_mermaid(nodes, edges, direction, retired), "text/plain; charset=utf-8", base + ".mmd")
+        parent = (q.get("parent") or [""])[0] or None          # schema 8: one drill-down level (default: top level)
+        everything = (q.get("levels") or [""])[0] == "all"
+        return Raw(to_mermaid(nodes, edges, direction, retired, parent=parent, all_levels=everything),
+                   "text/plain; charset=utf-8", base + ".mmd")
     if fmt in ("markdown", "md"):
         return Raw(to_markdown(conn, pid), "text/markdown; charset=utf-8", base + ".md")
     raise ApiError(400, "Unknown export format %r (json | mermaid | markdown)" % fmt)

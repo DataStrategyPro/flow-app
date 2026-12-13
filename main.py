@@ -203,7 +203,7 @@ def get():
                          Span("Amber: SharePoint", cls="lg rag-amber", title="Input is a standalone file on SharePoint"),
                          Span("Green: database", cls="lg rag-green", title="Input is read straight from a database table"),
                          Span("100%", cls="zoom", id="zoomLabel"), id="legend"),
-                     Div(id="phaseStrip"), Div(id="retiredCard", hidden=True),
+                     Div(id="phaseStrip"), Div(id="retiredCard", hidden=True), Div(id="drillBar", hidden=True),
                      id="canvas", tabindex="0"),
                  Div(id="sourcesPane", hidden=True), Div(id="overview", hidden=True), Div(id="chain", hidden=True), id="centre"),
                  Aside(id="panel")),
@@ -271,6 +271,7 @@ for _path, _method, _fn in [
     ("/api/projects/{pid:int}/nodes", "post", core.h_create_node),
     ("/api/projects/{pid:int}/edges", "post", core.h_create_edge),
     ("/api/projects/{pid:int}/layout", "put", core.h_layout),
+    ("/api/projects/{pid:int}/workbook-map", "post", core.h_apply_workbook_map),   # schema 8: workbook drill-down
     ("/api/projects/{pid:int}/export", "get", core.h_export),
     ("/api/export-all", "get", core.h_export_all),
     ("/api/import", "post", core.h_import),

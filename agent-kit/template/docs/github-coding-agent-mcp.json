@@ -10,7 +10,7 @@
       "tools": [
         "get_schema", "health", "get_process", "get_process_settings", "get_project", "get_project_settings",
         "create_node", "get_node", "update_node",
-        "create_edge", "update_edge",
+        "create_edge", "update_edge", "apply_workbook_map",
         "list_links", "add_link", "update_link",
         "list_sources", "get_source", "create_source", "update_source", "replace_source", "eliminate_source",
         "migration_status",

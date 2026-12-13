@@ -23,6 +23,8 @@ const S = {
   chain: { open: false, data: null, graphs: new Map(), expanded: new Set(JSON.parse(localStorage.getItem('flowkb.chain.expanded') || '[]')),
            sys: localStorage.getItem('flowkb.chain.sys') !== '0', shared: localStorage.getItem('flowkb.chain.shared') !== '0', k: null },
   hl: null,                  // Set of node ids highlighted from the sources view
+  drill: null,               // schema 8: id of the node whose sub-nodes are on screen (null = top level of the process)
+  drillCtx: new Set(),       // nodes outside the open level that connect straight into it (shown faded, e.g. source placeholders)
   pane: { open: false, scope: 'project', sort: 'priority', dir: -1, filter: 'all', stage: 'all', q: '', data: null, sel: null },
 };
 const PH = { discovery: 0, automation: 1, production: 2 };
@@ -57,7 +59,7 @@ const T = t => {
   const name = String(t == null ? 'unknown' : t).replace(/_/g, ' ');
   return { label: name, short: name, color: '#6b7280', fields: [], summary: [], shape: 'box', help: '', title_label: 'Title', title_placeholder: 'Title', unknown: true };
 };
-const APP_JS_VERSION = '3.5.0';   // must equal APP_VERSION in flowkb_core.py (tests/test_graph_layout.py checks)
+const APP_JS_VERSION = '3.6.0';   // must equal APP_VERSION in flowkb_core.py (tests/test_graph_layout.py checks)
 
 /* ---------------- API & save status ---------------- */
 function setStatus() {
@@ -129,6 +131,8 @@ async function openProject(id, focusNodeId) {
   const p = await api('GET', '/api/projects/' + id);
   S.project = p; S.nodes.clear(); S.edges.clear(); S.sel = null; S.hl = null;
   p.nodes.forEach(n => S.nodes.set(n.id, n)); p.edges.forEach(e => S.edges.set(e.id, e));
+  S.drill = null; if (focusNodeId && S.nodes.has(focusNodeId)) S.drill = S.nodes.get(focusNodeId).parent_node_id || null;
+  computeScope();
   setExtras(p); hideOverview(true);
   S.phaseView = localStorage.getItem('flowkb.phase.' + id) || 'all';
   delete p.nodes; delete p.edges; delete p.sources; delete p.recipients; delete p.run_progress; delete p.links; delete p.mapping_uses;
@@ -231,7 +235,10 @@ function buildNode(n) {
   const t = T(n.type);
   const el = h('div', { class: `node t-${n.type}`, 'data-id': n.id });
   const exp = h('button', { class: 'expand', title: 'Show / hide fields on the node' });
-  const head = h('div', { class: 'head' }, h('span', { text: t.short || t.label }), h('span', { class: 'tag' }), h('span', { class: 'rag' }), h('span', { class: 'lk', title: 'Links (code, files, docs)' }), h('span', { class: 'mp', title: 'Reusable mappings attached to this node' }), exp);
+  const drill = h('button', { class: 'drill', title: 'Open: show the sub-nodes inside (double-click the node does the same)' });
+  drill.addEventListener('click', e => { e.stopPropagation(); openLevel(n.id); });
+  drill.addEventListener('pointerdown', e => e.stopPropagation());
+  const head = h('div', { class: 'head' }, h('span', { text: t.short || t.label }), h('span', { class: 'tag' }), h('span', { class: 'rag' }), h('span', { class: 'lk', title: 'Links (code, files, docs)' }), h('span', { class: 'mp', title: 'Reusable mappings attached to this node' }), drill, exp);
   const title = h('div', { class: 'title', contenteditable: 'true', spellcheck: 'false', 'data-placeholder': t.title_placeholder });
   title.textContent = n.title || '';
   title.addEventListener('input', () => {
@@ -248,7 +255,11 @@ function buildNode(n) {
   el.style.left = n.x + 'px'; el.style.top = n.y + 'px';
   el.addEventListener('pointerdown', onNodePointerDown);
   handle.addEventListener('pointerdown', onHandlePointerDown);
-  el.addEventListener('dblclick', e => { if (e.target === el || e.target.classList.contains('summary')) { title.focus(); placeCaretEnd(title); } });
+  el.addEventListener('dblclick', e => {
+    if (!(e.target === el || e.target.classList.contains('summary') || e.target.closest('.head'))) return;
+    if (kidsOf(n.id).length) { e.stopPropagation(); openLevel(n.id); return; }       // a node with sub-nodes opens
+    title.focus(); placeCaretEnd(title);
+  });
   S.els.set(n.id, el);
   nodeLayer.append(el);
   refreshNode(n.id, true);
@@ -284,6 +295,11 @@ function refreshNode(id, rebuildFields) {
   el.classList.toggle('no-delivery', noDelivery);
   el.classList.toggle('hl', !!(S.hl && S.hl.has(id)));
   el.hidden = !isVisible(n);
+  const nk = kidsOf(id).length, db = $('.drill', el);
+  db.textContent = nk ? '⤵ ' + nk : ''; db.style.display = nk ? '' : 'none';
+  el.classList.toggle('has-kids', nk > 0);
+  el.classList.toggle('ctx', S.drillCtx.has(id));
+  el.classList.toggle('stale', (n.data || {}).map_stale === 'yes');
   const expanded = S.expanded.has(id);
   el.classList.toggle('expanded', expanded);
   $('.expand', el).textContent = expanded ? '▾' : '▸';
@@ -310,6 +326,7 @@ function setNodeField(id, key, value, sourceEl, isCol) {
   scheduleNodeSave(id); requestEdges();
 }
 function renderAll() {
+  renderDrillBar();
   nodeLayer.innerHTML = ''; S.els.clear();
   for (const n of S.nodes.values()) buildNode(n);
   buildSysNodes(); buildProcNodes();
@@ -354,7 +371,7 @@ function renderEdges() {
   for (const sn of S.sysNodes.values()) {
     if (!sn.visible) continue;
     const draw = (to, cls) => { const g = geometry(box(sn.id), box(to)), grp = svg('g', { class: 'sysfeed ' + cls }); grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': 'url(#arrowSys)' })); edgeLayer.append(grp); };
-    for (const id of sn.inputs) { const n = S.nodes.get(id); if (n && isVisible(n)) draw(id, ''); }
+    const to = new Set(); for (const id of sn.inputs) { const a = levelAnchor(id); if (a && !to.has(a)) { to.add(a); draw(a, a === id ? '' : 'lifted'); } }
     for (const t of sn.feeds) { const tn = S.sysNodes.get(t); if (tn && tn.visible) draw(t, 'chain'); }
   }
   // upstream processes -> the inputs they feed (labelled with the output they come from)
@@ -394,9 +411,31 @@ function renderEdges() {
     grp.addEventListener('dblclick', ev => { ev.stopPropagation(); editEdgeLabel(e.id); });
     edgeLayer.append(grp);
   }
+  // lifted edges: an edge into a node's hidden sub-nodes is drawn (dashed) to the node that contains them at this level,
+  // so a check or delivery wired to a sheet still shows against the workbook at the top level
+  const drawn = new Set();
+  for (const e of S.edges.values()) { if (isVisible(S.nodes.get(e.source_id)) && isVisible(S.nodes.get(e.target_id))) drawn.add(e.source_id + '>' + e.target_id); }
+  const lifted = new Map();
+  for (const e of S.edges.values()) {
+    const sn = S.nodes.get(e.source_id), tn = S.nodes.get(e.target_id);
+    if (!sn || !tn || (isVisible(sn) && isVisible(tn)) || (isRetired(sn) && !S.showRetired) || (isRetired(tn) && !S.showRetired)) continue;
+    const a = levelAnchor(e.source_id), b = levelAnchor(e.target_id);
+    if (!a || !b || a === b || drawn.has(a + '>' + b)) continue;
+    const k = a + '>' + b; if (!lifted.has(k)) lifted.set(k, { a, b, n: 0, inner: isVisible(sn) ? e.target_id : e.source_id }); lifted.get(k).n++;
+  }
+  for (const l of lifted.values()) {
+    const g = geometry(box(l.a), box(l.b)), grp = svg('g', { class: 'edge lifted quiet' });
+    grp.append(svg('path', { class: 'line', d: g.d, 'marker-end': 'url(#arrow)' }));
+    grp.append(svg('path', { class: 'hit', d: g.d }));
+    const t = svg('title', {}); t.textContent = l.n + ' connection' + (l.n > 1 ? 's' : '') + ' to nodes inside — click to open'; grp.append(t);
+    grp.addEventListener('pointerdown', ev => { ev.stopPropagation(); revealNode(l.inner); });
+    edgeLayer.append(grp);
+  }
   // virtual links (not edges): verification -> what it verifies, DB input -> Excel input it replaces, check sides
   const link = (a, b, label, cls) => {
-    const na = S.nodes.get(a), nb = S.nodes.get(b); if (!na || !nb || !isVisible(na) || !isVisible(nb)) return;
+    let na = S.nodes.get(a), nb = S.nodes.get(b); if (!na || !nb) return;
+    if (!isVisible(na) || !isVisible(nb)) { a = levelAnchor(a); b = levelAnchor(b); na = S.nodes.get(a); nb = S.nodes.get(b); cls += ' lifted'; }
+    if (!na || !nb || a === b || !isVisible(na) || !isVisible(nb)) return;
     const g = geometry(box(a), box(b)), grp = svg('g', { class: 'vlink ' + cls });
     grp.append(svg('path', { class: 'line', d: g.d }));
     const t = svg('text', { x: g.mid[0], y: g.mid[1] + 4, 'text-anchor': 'middle' }); t.textContent = label; grp.append(t);
@@ -440,7 +479,7 @@ function refreshSysNodes() {
   // a system shows while any input it supplies (directly, or through a system it feeds) is visible and "Source systems" is on
   const live = new Set();
   const mark = sn => { if (live.has(sn.id)) return; live.add(sn.id); for (const o of S.sysNodes.values()) if (o.feeds.includes(sn.id)) mark(o); };
-  for (const sn of S.sysNodes.values()) sn.count = sn.inputs.filter(id => isVisible(S.nodes.get(id))).length;
+  for (const sn of S.sysNodes.values()) sn.count = sn.inputs.filter(id => levelAnchor(id)).length;   // inputs inside a closed node count (drawn to it)
   if (S.showSys) for (const sn of S.sysNodes.values()) if (sn.count) mark(sn);
   for (const sn of S.sysNodes.values()) {
     sn.visible = live.has(sn.id);
@@ -454,7 +493,7 @@ function placeSysNodes() {
   const vis = Array.from(S.sysNodes.values()).filter(sn => sn.visible).concat(Array.from(S.procNodes.values()).filter(pn => pn.visible)); if (!vis.length) return;
   const ins = Array.from(S.nodes.values()).filter(n => n.type === 'input' && isVisible(n));
   const leftX = ins.length ? Math.min(...ins.map(n => n.x)) : 40;
-  const specs = vis.map(sn => { const el = S.els.get(sn.id); return { id: sn.id, w: el.offsetWidth || 170, h: el.offsetHeight || 46, inputs: sn.inputs.filter(id => isVisible(S.nodes.get(id))), feeds: (sn.type === 'system' ? sn.feeds : []).filter(t => S.sysNodes.get(t) && S.sysNodes.get(t).visible) }; });
+  const specs = vis.map(sn => { const el = S.els.get(sn.id); return { id: sn.id, w: el.offsetWidth || 170, h: el.offsetHeight || 46, inputs: Array.from(new Set(sn.inputs.map(levelAnchor).filter(Boolean))), feeds: (sn.type === 'system' ? sn.feeds : []).filter(t => S.sysNodes.get(t) && S.sysNodes.get(t).visible) }; });
   const pos = FlowLayout.placeSystems(specs, id => { const n = S.nodes.get(id), el = S.els.get(id); return n && el ? { x: n.x, y: n.y, w: el.offsetWidth, h: el.offsetHeight } : null; }, leftX);
   for (const sn of vis) { const p = pos[sn.id]; if (!p) continue; sn.x = Math.round(p.x); sn.y = Math.round(p.y); const el = S.els.get(sn.id); el.style.left = sn.x + 'px'; el.style.top = sn.y + 'px'; }
 }
@@ -492,6 +531,7 @@ async function addNode(type, at) {
   try {
     const body = { type, title: '', x: Math.round(p.x), y: Math.round(p.y), data: {} };
     if (S.phaseView !== 'all' && PH[S.phaseView] > 0) body.phase_from = S.phaseView;   // stay visible in the phase being viewed
+    if (S.drill) body.parent_node_id = S.drill;                                           // added inside the open node
     const n = await api('POST', `/api/projects/${S.project.id}/nodes`, body);
     if (n.source_id) { const src = await api('GET', '/api/sources/' + n.source_id); S.sources.set(src.id, src); }
     S.nodes.set(n.id, n); buildNode(n); updateEmpty(); afterChange();
@@ -505,12 +545,13 @@ async function deleteNode(id) {
   S.nodes.delete(id); const el = S.els.get(id); if (el) el.remove(); S.els.delete(id);
   for (const e of Array.from(S.edges.values())) if (e.source_id === id || e.target_id === id) S.edges.delete(e.id);
   S.sel = null; renderEdges(); renderPanel(); updateEmpty();
-  try { await api('DELETE', '/api/nodes/' + id); toast('Deleted ' + (n.title || T(n.type).label)); await reloadProject(); } catch (e) { fail(e); }
+  const nk = kidsOf(id).length;
+  try { await api('DELETE', '/api/nodes/' + id); toast('Deleted ' + (n.title || T(n.type).label) + (nk ? ` (its ${nk} sub-node${nk === 1 ? '' : 's'} moved up a level)` : '')); await reloadProject(); renderDrillBar(); } catch (e) { fail(e); }
 }
 async function duplicateNode(id) {
   const n = S.nodes.get(id); if (!n) return;
   try {
-    const body = { type: n.type, title: n.title ? n.title + ' (copy)' : '', x: n.x + 40, y: n.y + 40, data: n.data, phase_from: n.phase_from };
+    const body = { type: n.type, title: n.title ? n.title + ' (copy)' : '', x: n.x + 40, y: n.y + 40, data: n.data, phase_from: n.phase_from, parent_node_id: n.parent_node_id || null };
     for (const f of T(n.type).fields) if (f.col && n[f.key] != null) body[f.key] = n[f.key];
     const c = await api('POST', `/api/projects/${S.project.id}/nodes`, body);
     if (c.source_id) { const src = await api('GET', '/api/sources/' + c.source_id); S.sources.set(src.id, src); }
@@ -551,6 +592,7 @@ function renderNodePanel(P, n) {
     P.append(panelField(f.label, fieldInput(n, f, false)));
     if (f.kind === 'code' && (n.data || {})[f.key]) P.append(h('pre', { class: 'code', text: n.data[f.key] }));
   }
+  renderDrillSection(P, n);
   if (n.type === 'input') renderSourceSection(P, n);
   if (n.type === 'verification' || n.type === 'check') renderRunsSection(P, n);
   if (n.type === 'output') renderOutputDeliverySection(P, n);
@@ -567,7 +609,7 @@ function renderNodePanel(P, n) {
     for (const e of arr) {
       const o = S.nodes.get(e[other]); if (!o) continue;
       ul.append(h('li', {}, h('span', { class: `pill t-${o.type}`, text: T(o.type).label }),
-        h('a', { text: o.title || '(untitled)', onclick: () => { select({ kind: 'node', id: o.id }); centerOn(o.id); } }),
+        h('a', { text: o.title || '(untitled)', onclick: () => { revealNode(o.id); select({ kind: 'node', id: o.id }); centerOn(o.id); } }),
         e.label ? h('span', { class: 'muted', text: '“' + e.label + '”' }) : null,
         h('button', { class: 'x', title: 'Remove connection', text: '✕', onclick: () => deleteEdge(e.id) })));
     }
@@ -580,10 +622,46 @@ function renderNodePanel(P, n) {
     h('button', { class: 'danger', text: 'Delete node', onclick: () => deleteNode(n.id) })));
   P.append(h('div', { class: 'hint', html: 'Saved automatically. Tip: type directly on the node, or click <b>▸</b> on the node to edit fields in place. <kbd>Del</kbd> deletes the selected item, <kbd>Esc</kbd> deselects.' }));
 }
+const MAP_HIDE = new Set(['map_id', 'map_key', 'map_title', 'map_label']);
+function factValue(v) {
+  if (v && typeof v === 'string' && /^[\[{]/.test(v)) { try { v = JSON.parse(v); } catch (e) { /* plain text */ } }
+  if (Array.isArray(v)) return v.map(x => typeof x === 'object' && x ? Object.entries(x).map(([k, y]) => `${k}: ${Array.isArray(y) ? y.join(', ') : y}`).join(' · ') : String(x)).join('\n');
+  if (v && typeof v === 'object') return Object.entries(v).map(([k, y]) => `${k}: ${typeof y === 'object' ? JSON.stringify(y) : y}`).join('\n');
+  return String(v);
+}
+function factsTable(obj, skip) {
+  const tb = h('table', { class: 'facts' });
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (MAP_HIDE.has(k) || (skip && skip.has(k)) || v === '' || v == null) continue;
+    tb.append(h('tr', {}, h('th', { text: k.replace(/_/g, ' ') }), h('td', {}, h('pre', { text: factValue(v) }))));
+  }
+  return tb.children.length ? tb : null;
+}
+function renderDrillSection(P, n) {
+  const kids = kidsOf(n.id), par = n.parent_node_id && S.nodes.get(n.parent_node_id);
+  if (par) P.append(h('div', { class: 'hint' }, 'Inside ', h('a', { text: par.title || T(par.type).label, onclick: () => { openLevel(par.parent_node_id || null); select({ kind: 'node', id: par.id }); } }), '.'));
+  if (kids.length) P.append(h('div', { class: 'row' }, h('button', { class: 'primary', text: `Open ▸ (${kids.length} sub-node${kids.length === 1 ? '' : 's'})`, onclick: () => openLevel(n.id) })));
+  const d = n.data || {};
+  if (!d.map_id) return;
+  if (d.map_stale === 'yes') P.append(h('div', { class: 'hint warn-hint', text: 'Not found in the latest workbook map: check whether it was removed or renamed.' }));
+  const fieldKeys = new Set(T(n.type).fields.map(f => f.key));
+  const tb = factsTable(d, fieldKeys);
+  if (tb) { P.append(h('div', { class: 'section-title', text: 'Workbook map (structure only)' })); P.append(tb); }
+}
 function renderEdgePanel(P, e) {
   const s = S.nodes.get(e.source_id), t = S.nodes.get(e.target_id);
   P.append(h('h3', { text: 'Connection' }));
   P.append(h('div', { class: 'sub' }, (s && s.title) || '(untitled)', '  →  ', (t && t.title) || '(untitled)'));
+  const d = e.data || {};
+  if (d.stale) P.append(h('div', { class: 'hint warn-hint', text: 'Not found in the latest workbook map.' }));
+  const flows = Array.isArray(d.flows) ? d.flows : null;
+  const facts = factsTable(d, new Set(['stale', 'flows']));
+  if (facts || flows) P.append(h('div', { class: 'section-title', text: 'Data flow' }));
+  if (facts) P.append(facts);
+  for (const f of flows || []) {                       // one block per mechanism between these two nodes (VLOOKUP, SUMIFS, pivot...)
+    P.append(h('div', { class: 'flow-head', text: f.mechanism + (f.formula_count ? ` · ${f.formula_count} formula${f.formula_count === 1 ? '' : 's'}` : '') }));
+    const t = factsTable(f, new Set(['mechanism', 'formula_count'])); if (t) P.append(t);
+  }
   const li = h('input', { type: 'text', placeholder: 'e.g. lookup, GL balances, validates, signs off' }); li.value = e.label || '';
   let timer; li.addEventListener('input', () => { e.label = li.value; renderEdges(); clearTimeout(timer); timer = setTimeout(() => setEdgeLabel(e.id, li.value), 400); });
   P.append(panelField('Label (optional)', li));
@@ -643,7 +721,7 @@ function onHandlePointerDown(e) {
 }
 canvas.addEventListener('pointerdown', e => {
   if (e.button !== 0 && e.button !== 1) return;
-  if (e.target.closest('.node:not(.t-system):not(.t-upproc)') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
+  if (e.target.closest('.node:not(.t-system):not(.t-upproc)') || e.target.closest('#legend') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard') || e.target.closest('#drillBar')) return;
   if (document.activeElement && document.activeElement !== canvas && document.activeElement.blur) document.activeElement.blur();
   if (S.sel) select(null);
   drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: S.view.x, vy: S.view.y };
@@ -683,7 +761,7 @@ canvas.addEventListener('wheel', e => {
   else { S.view.x -= e.deltaX; applyView(); }
 }, { passive: false });
 canvas.addEventListener('dblclick', e => {
-  if (e.target.closest('.node') || e.target.closest('.edge') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard')) return;
+  if (e.target.closest('.node') || e.target.closest('.edge') || e.target.closest('#phaseStrip') || e.target.closest('#retiredCard') || e.target.closest('#drillBar')) return;
   const w = toWorld(e.clientX, e.clientY);
   quickAddMenu(e.clientX, e.clientY, { x: Math.round(w.x - 110), y: Math.round(w.y - 30) });
 });
@@ -699,21 +777,21 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel) {
     e.preventDefault();
     if (S.sel.kind === 'node') deleteNode(S.sel.id); else deleteEdge(S.sel.id);
-  } else if (e.key === 'Escape') { if (S.hl) { S.pane.sel = null; setHighlight(null); if (S.pane.open) renderPane(); } select(null); }
+  } else if (e.key === 'Escape') { if (!S.sel && !S.hl && S.drill) { openLevel((S.nodes.get(S.drill) || {}).parent_node_id || null); return; } if (S.hl) { S.pane.sel = null; setHighlight(null); if (S.pane.open) renderPane(); } select(null); }
   else if (e.key === 'Enter' && S.sel && S.sel.kind === 'node') { e.preventDefault(); const t = $('.title', S.els.get(S.sel.id)); t.focus(); placeCaretEnd(t); }
 });
 
 /* ---------------- Tidy layout ---------------- */
 async function tidy() {
-  const nodes = Array.from(S.nodes.values()); if (!nodes.length) return;
+  const nodes = Array.from(S.nodes.values()).filter(inScope); if (!nodes.length) return;   // only the level on screen
   // size of every node, including ones hidden by the phase filter, so the layout is the same whichever phase is on screen
   const size = id => { const el = S.els.get(id), was = el.hidden; if (was) el.hidden = false; const r = { w: el.offsetWidth || 220, h: el.offsetHeight || 72 }; if (was) el.hidden = true; return r; };
   const r = canvas.getBoundingClientRect();
   const sysAll = (S.showSys ? Array.from(S.sysNodes.values()) : []).concat(S.showProcs ? Array.from(S.procNodes.values()).map(pn => ({ id: pn.id, inputs: pn.inputs, feeds: [] })) : []);
   const lay = FlowLayout.compute({
-    nodes: nodes.map(n => Object.assign({ id: n.id, type: n.type, x: n.x, y: n.y, partner: n.type === 'verification' ? n.verifies_node_id : null }, size(n.id))),
-    edges: Array.from(S.edges.values()).map(e => ({ s: e.source_id, t: e.target_id })),
-    systems: sysAll.map(sn => Object.assign({ id: sn.id, inputs: sn.inputs, feeds: sn.feeds }, size(sn.id))),
+    nodes: nodes.map(n => Object.assign({ id: n.id, type: n.type, x: n.x, y: n.y, partner: n.type === 'verification' ? scopeAnchor(n.verifies_node_id) : null }, size(n.id))),
+    edges: liftedPairs(),            // edges to sub-nodes count as edges to the node containing them, so the level still lays out as a flow
+    systems: sysAll.map(sn => Object.assign({ id: sn.id, inputs: Array.from(new Set((sn.inputs || []).map(scopeAnchor).filter(Boolean))), feeds: sn.feeds }, size(sn.id))),
     aspect: Math.min(2.2, Math.max(1.3, r.width / Math.max(300, r.height))),
   });
   for (const n of nodes) { const p = lay.pos[n.id]; if (p) { n.x = p.x; n.y = p.y; } }
@@ -983,7 +1061,47 @@ function inPhase(n, ph) {
   return a <= PH[ph] && (S.showRetired || PH[ph] < z);
 }
 function isRetired(n) { return n.status === 'archived' || n.status === 'superseded'; }
-function isVisible(n) { if (!n) return false; if (isRetired(n) && !S.showRetired) return false; return inPhase(n, S.phaseView); }
+function isVisible(n) { if (!n) return false; if (!inScope(n)) return false; if (isRetired(n) && !S.showRetired) return false; return inPhase(n, S.phaseView); }
+
+/* ---------------- Drill-down (schema 8): sub-nodes inside a node, e.g. the sheets of one Excel workbook ---------------- */
+function kidsOf(id) { return Array.from(S.nodes.values()).filter(n => n.parent_node_id === id); }
+function inScope(n) { return (n.parent_node_id || null) === S.drill ? n.id !== S.drill : S.drillCtx.has(n.id); }
+// like levelAnchor, but ignoring filters (Tidy lays out every node of the level, whatever phase is on screen)
+function scopeAnchor(id) { let n = S.nodes.get(id), i = 0; while (n && i++ < 20) { if (inScope(n)) return n.id; n = S.nodes.get(n.parent_node_id); } return null; }
+function liftedPairs() {
+  const seen = new Set(), out = [];
+  for (const e of S.edges.values()) { const a = scopeAnchor(e.source_id), b = scopeAnchor(e.target_id); if (!a || !b || a === b || seen.has(a + '>' + b)) continue; seen.add(a + '>' + b); out.push({ s: a, t: b }); }
+  return out;
+}
+// the node that stands for id at the current drill level: itself, or the ancestor that contains it (null if neither is shown)
+function levelAnchor(id) { let n = S.nodes.get(id), i = 0; while (n && i++ < 20) { if (isVisible(n)) return n.id; n = S.nodes.get(n.parent_node_id); } return null; }
+function computeScope() {
+  S.drillCtx = new Set();
+  if (!S.drill) return;
+  const kid = id => { const n = S.nodes.get(id); return !!n && n.parent_node_id === S.drill; };
+  for (const e of S.edges.values()) {
+    if (kid(e.target_id) && !kid(e.source_id) && e.source_id !== S.drill) S.drillCtx.add(e.source_id);
+    if (kid(e.source_id) && !kid(e.target_id) && e.target_id !== S.drill) S.drillCtx.add(e.target_id);
+  }
+}
+function drillPath() { const path = []; let id = S.drill; while (id && S.nodes.has(id) && path.length < 20) { path.unshift(S.nodes.get(id)); id = S.nodes.get(id).parent_node_id; } return path; }
+function openLevel(id) {
+  flushAll();
+  S.drill = id || null; computeScope(); S.sel = null;
+  afterChange(); renderPanel(); renderDrillBar(); fitView();
+}
+function revealNode(id) { const n = S.nodes.get(id); if (n && !inScope(n)) openLevel(n.parent_node_id || null); }
+function renderDrillBar() {
+  const bar = $('#drillBar'); if (!bar) return;
+  bar.innerHTML = '';
+  if (!S.drill || !S.project) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.append(h('button', { class: 'up', text: '↑ Up', title: 'Back to the level above (Esc)', onclick: () => openLevel((S.nodes.get(S.drill) || {}).parent_node_id || null) }));
+  bar.append(h('a', { text: S.project.name, onclick: () => openLevel(null) }));
+  for (const n of drillPath()) { bar.append(h('span', { class: 'sep', text: '›' })); bar.append(h('a', { text: n.title || T(n.type).label, onclick: () => openLevel(n.id) })); }
+  const k = kidsOf(S.drill).length, c = S.drillCtx.size;
+  bar.append(h('span', { class: 'muted', text: `${k} sub-node${k === 1 ? '' : 's'}` + (c ? ` · ${c} connected from outside (faded)` : '') }));
+}
 function statusText(n) {
   if (n.status === 'signed_off') return 'Signed off by ' + (n.signed_off_by || '?') + ' on ' + (n.signed_off_at || '').slice(0, 10);
   if (n.status === 'archived') return 'Archived ' + (n.archived_at || '').slice(0, 10) + ' (signed off by ' + (n.signed_off_by || '?') + '). Hidden from the graph; results kept.';
@@ -1007,6 +1125,8 @@ async function reloadProject(selectId) {
   setExtras(p); setReviewBadge(p.review_count || 0);
   delete p.nodes; delete p.edges; delete p.sources; delete p.recipients; delete p.run_progress; delete p.links; delete p.mapping_uses;
   S.hl = hl ? new Set(Array.from(hl).filter(x => S.nodes.has(x))) : null;
+  if (S.drill && !S.nodes.has(S.drill)) S.drill = null;
+  computeScope();
   renderAll(); S.view = view; applyView();
   if (keep && S.nodes.has(keep)) select({ kind: 'node', id: keep }); else renderPanel();
   if (S.pane.open) loadPane();
@@ -1122,7 +1242,7 @@ function renderSourceSection(P, n) {
   box.append(acts);
   P.append(box);
 }
-function gotoNode(id) { const n = S.nodes.get(id); if (!n) return; if (!isVisible(n)) { S.showRetired = true; if (!inPhase(n, S.phaseView)) S.phaseView = 'all'; afterChange(); } select({ kind: 'node', id }); centerOn(id); }
+function gotoNode(id) { const n = S.nodes.get(id); if (!n) return; revealNode(id); if (!isVisible(n)) { S.showRetired = true; if (!inPhase(n, S.phaseView)) S.phaseView = 'all'; afterChange(); } select({ kind: 'node', id }); centerOn(id); }
 async function replaceDialog(s) {
   const whs = S.systems.filter(x => x.kind === 'data_warehouse');
   const viaDefault = (s.systems || []).length && whs.length === 1 ? String(whs[0].id) : '';

@@ -568,3 +568,25 @@ body.chain-open #panel{display:none}
 .cx-proc .cnt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cx-up .sm{white-space:normal;line-height:1.25}
 #panel .fedby-add{margin-bottom:14px}
+
+/* schema 8: drill-down into a node's sub-nodes (e.g. the sheets, VBA modules and Power Queries of one workbook) */
+#drillBar{position:absolute;top:48px;left:50%;transform:translateX(-50%);display:flex;gap:6px;align-items:center;background:#0f172a;color:#e2e8f0;border-radius:999px;padding:4px 12px 4px 4px;z-index:6;font-size:12px;box-shadow:0 2px 8px rgba(15,23,42,.18);white-space:nowrap;max-width:90%;overflow:hidden}
+#drillBar[hidden]{display:none}
+#drillBar a{color:#fff;font-weight:600;cursor:pointer;text-decoration:none}
+#drillBar a:hover{text-decoration:underline}
+#drillBar .sep{color:#94a3b8}
+#drillBar .muted{color:#94a3b8;margin-left:6px}
+#drillBar .up{border:0;border-radius:999px;background:#334155;color:#fff;padding:3px 10px;font-weight:600;cursor:pointer}
+.node .drill{border:1px solid currentColor;border-radius:6px;background:#fff;font-size:11px;font-weight:700;padding:0 5px;margin-left:4px;cursor:pointer;line-height:16px}
+.node.has-kids{box-shadow:4px 4px 0 -1px #fff,4px 4px 0 0 var(--line),8px 8px 0 -1px #fff,8px 8px 0 0 var(--line)}
+.node.ctx{opacity:.55;border-style:dashed}
+.node.stale{outline:2px dashed #dc2626;outline-offset:2px}
+table.facts{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 10px}
+table.facts th{text-align:left;vertical-align:top;color:#475569;font-weight:600;padding:3px 6px 3px 0;white-space:nowrap;width:1%}
+table.facts td{padding:3px 0;border-bottom:1px solid #f1f5f9}
+table.facts pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.flow-head{font-weight:700;font-size:12px;margin:8px 0 2px;color:#0f172a}
+
+/* drill-down: edges to hidden sub-nodes, drawn to the containing node */
+.edge.lifted .line, .vlink.lifted .line { stroke-dasharray: 4 4; opacity: .55; }
+.edge.lifted { cursor: zoom-in; }

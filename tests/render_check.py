@@ -243,8 +243,10 @@ def main():
         c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
         procs = [(r[0], r[1]) for r in c.execute("select id, name from projects order by id")]
         counts = {}
+        has_parent = any(r[1] == "parent_node_id" for r in c.execute("pragma table_info(nodes)"))      # schema 8 drill-down
         for pid, _n in procs:
-            counts[pid] = c.execute("select count(*) from nodes where project_id=? and status not in ('archived','superseded')", (pid,)).fetchone()[0]
+            counts[pid] = c.execute("select count(*) from nodes where project_id=? and status not in ('archived','superseded')"
+                                    + (" and parent_node_id is null" if has_parent else ""), (pid,)).fetchone()[0]   # top level only
         sysexp = {}
         for pid, _n in procs:
             direct = {r[0] for r in c.execute("select distinct o.system_id from nodes n join source_origins o on o.source_id = n.source_id "
@@ -275,7 +277,7 @@ def main():
                     page.evaluate("id => localStorage.setItem('flowkb.lastProject', String(id))", pid)
                     page.goto(base + "/"); page.wait_for_selector("#nodeLayer", state="attached"); page.wait_for_timeout(1200)
                     toast = page.evaluate("(() => { const t = document.querySelector('#toast'); return t && !t.hidden && t.className === 'err' ? t.textContent : '' })()")
-                    drawn = page.locator("#nodeLayer .node:not(.t-system):not(.t-upproc)").count()
+                    drawn = page.locator("#nodeLayer .node:not(.t-system):not(.t-upproc):not([hidden])").count()   # sub-nodes stay hidden until opened
                     panel = page.evaluate("document.querySelector('#panel').children.length")
                     tag = "%s / process %d" % (label, pid)
                     if toast: problems.append("%s: error toast: %s" % (tag, toast))
