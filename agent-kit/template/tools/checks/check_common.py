@@ -12,6 +12,14 @@ Writes under the data root go through `guard_write` / `safe_open` / `safe_write_
 `validation/` and the per-process `_history/` folder may be written, never `reference/` or `input/`, never code files, and never
 loose files at the process or period level. The one exception is `tools/scaffold_period.py` (scaffold=True), which creates the
 period folders and README stubs. See the "Never write to the data root" rule in .github/copilot-instructions.md.
+
+Reference files are for assessment and validation only (the "reference is never a runtime input" rule). `reference/` holds the
+client's original workbook for a period; once the process is automated it will not exist. So every runtime reader here
+(`load_rows`, the `check_` runner, `process_` / `report_` scripts) refuses a path in `reference/` (`assert_runtime_source`). Only a
+`verify_` script (tests/verification/) may read it, and only as its LEFT side (`load_rows(..., allow_reference=True)`).
+What the reference may give the automation is (a) mappings, extracted once into the Excel config workbook
+`<data_root>/<process>/_config/mappings.xlsx` by `tools/extract_mappings.py` and maintained there by people, and (b) transformation
+rules, written as code in `src/<slug>/`. Never a number: figures refresh every period and come from live inputs (`input/`, SQL).
 """
 import csv
 import datetime as dt
@@ -186,7 +194,10 @@ DEFAULT_DATA_ROOT = "Automated Processes"
 ROLE_FOLDERS = ("reference", "input", "output", "validation")      # "archive" is output/archive
 ROLES = ROLE_FOLDERS + ("archive",)
 HISTORY_DIR = "_history"                                             # <data_root>/<process>/_history/: state kept across periods by check_ scripts
+CONFIG_DIR = "_config"                                               # <data_root>/<process>/_config/: Excel config (mappings) kept across periods
+CONFIG_WORKBOOK = "mappings.xlsx"                                    # the mapping config workbook in _config/ (one sheet per mapping)
 WRITABLE_ROLES = ("output", "archive", "validation", "history")      # the only places a script may write under the data root
+# _config/ is written only by tools/extract_mappings.py (config=True) and by people; runtime scripts only read it.
 CODE_SUFFIXES = (".py", ".pyw", ".pyc", ".ipynb", ".sql", ".ps1", ".psm1", ".sh", ".bash", ".bat", ".cmd", ".js", ".ts", ".vbs", ".r", ".rb", ".pl")
 _WIN_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//[^/])")           # C:\x, C:/x, \\server\share
 
@@ -301,7 +312,7 @@ def locate(path, cfg=None, repo_root=None, environ=None):
         parts = ([None] + ps[idx[-1]:] if idx[-1] == 0 else ps[idx[-1] - 1:]) if idx else []
     proc = parts[0] if len(parts) > 1 else None
     period = parts[1] if len(parts) > 2 and re.fullmatch(r"\d{6}", parts[1]) else None
-    role = "history" if len(parts) > 1 and parts[1] == HISTORY_DIR else None
+    role = "history" if len(parts) > 1 and parts[1] == HISTORY_DIR else "config" if len(parts) > 1 and parts[1] == CONFIG_DIR else None
     if period and len(parts) > 2:
         first = parts[2].lower()
         if first == "output" and len(parts) > 3 and parts[3].lower() == "archive":
@@ -312,13 +323,45 @@ def locate(path, cfg=None, repo_root=None, environ=None):
 
 
 def infer_role(path, cfg=None, repo_root=None, environ=None):
-    "reference | input | output | archive | validation | history (<process>/_history/) | None, from the folder the file sits in."
+    "reference | input | output | archive | validation | history (<process>/_history/) | config (<process>/_config/) | None, from the folder."
     return locate(path, cfg, repo_root, environ)[2]
 
 
 def history_dir(cfg, repo_root, environ=None):
     "<data_root>/<process>/_history: state the check_ scripts keep across periods (the stale-mapping key history). Local, never sent to Flow."
     return process_dir(cfg, repo_root, None, environ) / HISTORY_DIR
+
+
+def config_dir(cfg, repo_root, environ=None):
+    """<data_root>/<process>/_config: the Excel config workbook(s) that hold the process's MAPPINGS (product to category, account to
+    reporting line...). They were extracted once from the reference workbook by tools/extract_mappings.py and are maintained by people
+    from then on, so they exist every period, unlike reference/. Mappings only: never figures that refresh each period."""
+    return process_dir(cfg, repo_root, None, environ) / CONFIG_DIR
+
+
+def config_workbook(cfg, repo_root, environ=None):
+    "<data_root>/<process>/_config/mappings.xlsx"
+    return config_dir(cfg, repo_root, environ) / CONFIG_WORKBOOK
+
+
+def is_reference_path(path, cfg=None, repo_root=None, environ=None):
+    """True when `path` is (or is inside) a period's reference/ folder: <process>/<YYYYMM>/reference/... under the data root, or any
+    <YYYYMM>/reference/ segment when the data root cannot be resolved."""
+    if infer_role(path, cfg, repo_root, environ) == "reference":
+        return True
+    parts = [x.lower() for x in Path(os.path.normpath(str(path))).parts]
+    return any(re.fullmatch(r"\d{6}", parts[i]) and parts[i + 1] == "reference" for i in range(len(parts) - 1))
+
+
+def assert_runtime_source(path, cfg=None, repo_root=None, environ=None, what="runtime input"):
+    """Refuse (SystemExit) a runtime read from a period's reference/ folder. Reference files are for assessment and validation only:
+    the automated process must run when no reference file exists. Mappings belong in _config/ (tools/extract_mappings.py), rules in
+    code, and figures in live inputs (input/ or SQL). Never add a fallback to the reference when a live input is missing."""
+    if is_reference_path(path, cfg, repo_root, environ):
+        shown = portable_ref(path, cfg or {}, repo_root or ".", environ) if cfg is not None and repo_root is not None else Path(path).name
+        sys.exit("Refusing to read %s as a %s: reference/ is for assessment and validation only (verify_ scripts, left side). "
+                 "Take figures from input/ or SQL, mappings from _config/ (tools/extract_mappings.py), rules from code." % (shown, what))
+    return Path(path)
 
 
 def history_paths(cfg, repo_root, slug, environ=None):
@@ -343,19 +386,20 @@ def _scaffold_shape(parts, is_dir):
         if n <= 1:
             return True
         if n == 2:
-            return bool(re.fullmatch(r"\d{6}", parts[1])) or parts[1] == HISTORY_DIR
+            return bool(re.fullmatch(r"\d{6}", parts[1])) or parts[1] in (HISTORY_DIR, CONFIG_DIR)
         if n == 3 and re.fullmatch(r"\d{6}", parts[1]):
             return parts[2] in ROLE_FOLDERS
         return n == 4 and re.fullmatch(r"\d{6}", parts[1]) is not None and parts[2] == "output" and parts[3] == "archive"
     return bool(parts) and parts[-1] == "README.md" and _scaffold_shape(parts[:-1], True)
 
 
-def guard_write(path, cfg, repo_root, scaffold=False, is_dir=False, environ=None):
+def guard_write(path, cfg, repo_root, scaffold=False, is_dir=False, environ=None, config=False):
     """Refuse (SystemExit) a write the data-root rule forbids; return the absolute Path when it is fine. Applies only to paths under the data
     root (the repo and other folders are not this guard's business). Under the data root a script may write ONLY to
     <process>/<period>/{output, output/archive, validation}/ and <process>/_history/. Never to reference/ or input/, never loose files
     at the root/process/period level, and never a code file (.py .sql .ps1 .sh ...) anywhere. `scaffold=True` is for
-    tools/scaffold_period.py alone: it may also create the period folders and README.md stubs, nothing else."""
+    tools/scaffold_period.py alone: it may also create the period folders and README.md stubs, nothing else. `config=True` is for
+    tools/extract_mappings.py alone: it may also write the Excel config under <process>/_config/ (mappings, never figures)."""
     p = Path(os.path.abspath(os.path.expanduser(str(path))))
     dr = data_root_info(cfg, repo_root, environ)["path"]
     parts = _rel_parts(p, dr)
@@ -367,36 +411,38 @@ def guard_write(path, cfg, repo_root, scaffold=False, is_dir=False, environ=None
     role = locate(p, cfg, repo_root, environ)[2]
     if role in WRITABLE_ROLES:
         return p
+    if config and role == "config" and (is_dir or p.suffix.lower() in (".xlsx", ".md")):
+        return p
     if scaffold and _scaffold_shape(parts, is_dir):
         return p
     sys.exit("Refusing to write %s: under the data root scripts may write only to output/, output/archive/, validation/ and <process>/_history/ "
-             "(reference/ and input/ are read-only; only /scaffold-period creates period folders and README stubs)." % shown)
+             "(reference/ and input/ are read-only; only /scaffold-period creates period folders and README stubs; only tools/extract_mappings.py writes _config/)." % shown)
 
 
-def safe_mkdir(path, cfg, repo_root, scaffold=False, environ=None):
+def safe_mkdir(path, cfg, repo_root, scaffold=False, environ=None, config=False):
     "mkdir -p, after guard_write."
-    p = guard_write(path, cfg, repo_root, scaffold=scaffold, is_dir=True, environ=environ)
+    p = guard_write(path, cfg, repo_root, scaffold=scaffold, is_dir=True, environ=environ, config=config)
     p.mkdir(parents=True, exist_ok=True)
     return p
 
 
-def safe_open(path, cfg, repo_root, mode="w", scaffold=False, environ=None, **kw):
+def safe_open(path, cfg, repo_root, mode="w", scaffold=False, environ=None, config=False, **kw):
     "open() for writing under the guard (creates the parent folder through safe_mkdir). Reading modes are not guarded."
     if not set(mode) & set("wax+"):
         return open(path, mode, **kw)
-    p = guard_write(path, cfg, repo_root, scaffold=scaffold, environ=environ)
-    safe_mkdir(p.parent, cfg, repo_root, scaffold=scaffold, environ=environ)
+    p = guard_write(path, cfg, repo_root, scaffold=scaffold, environ=environ, config=config)
+    safe_mkdir(p.parent, cfg, repo_root, scaffold=scaffold, environ=environ, config=config)
     return open(p, mode, **kw)
 
 
-def safe_write_text(path, text, cfg, repo_root, scaffold=False, environ=None):
-    with safe_open(path, cfg, repo_root, "w", scaffold=scaffold, environ=environ, encoding="utf8") as f:
+def safe_write_text(path, text, cfg, repo_root, scaffold=False, environ=None, config=False):
+    with safe_open(path, cfg, repo_root, "w", scaffold=scaffold, environ=environ, config=config, encoding="utf8") as f:
         f.write(text)
     return Path(path)
 
 
 def expand_spec_path(text, cfg, repo_root, period=None):
-    """Fill {data_root}, {process_dir}, {period} and {process} in a data spec path (other braces are left alone), expand
+    """Fill {data_root}, {process_dir}, {period}, {process} and {config_dir} in a data spec path (other braces are left alone), expand
     ~ and environment variables, and return an absolute Path. A relative path resolves against the repo root; an absolute one
     (e.g. a OneDrive-mapped folder) is used as is."""
     root = Path(repo_root)
@@ -409,7 +455,9 @@ def expand_spec_path(text, cfg, repo_root, period=None):
         vals["period"] = str(period or "")
     if "{process}" in text:
         vals["process"] = cfg["process"]["name"]
-    text = re.sub(r"\{(data_root|process_dir|period|process)\}", lambda m: vals[m.group(1)], text)
+    if "{config_dir}" in text:
+        vals["config_dir"] = str(config_dir(cfg, root))
+    text = re.sub(r"\{(data_root|process_dir|period|process|config_dir)\}", lambda m: vals[m.group(1)], text)
     p = _to_path(_expand_text(text, "data path"), "data path")
     return Path(os.path.normpath(str(p if p.is_absolute() else root / p)))
 
@@ -520,18 +568,24 @@ def read_xlsx_table(path, sheet="", bounds=""):
         wb.close()
 
 
-def load_rows(root, spec, cfg=None, period=None):
+def load_rows(root, spec, cfg=None, period=None, allow_reference=False):
     """Side spec -> (rows, meta). Specs: csv:<path> | xlsx:<path>#<sheet>[!<bounds>] (bounds: see read_xlsx_table; default header row 1, to the end) | sql:<path to .sql>.
     A path may be relative to the repo root (as before) or absolute (e.g. under an external data root), may start with ~ or use
-    environment variables, and may use the placeholders {data_root}, {process_dir} (= <data_root>/<process>/<period>) and {period}.
-    Flow only ever sees a portable reference (see portable_ref), never a local absolute path.
-    SQL goes through tests/verification/verify_template.py's read-only loader when it is present."""
+    environment variables, and may use the placeholders {data_root}, {process_dir} (= <data_root>/<process>/<period>), {period} and
+    {config_dir} (= <data_root>/<process>/_config, the Excel mapping config).
+    A path in a period's reference/ folder is REFUSED (assert_runtime_source): reference files are assessment and validation only.
+    Only a verify_ script passes allow_reference=True, for its left (reference) side.
+    Flow only ever sees a portable reference (see portable_ref), never a local absolute path."""
     cfg = cfg or {}
     kind, _, rest = spec.partition(":")
     if kind in ("csv", "xlsx"):
         path_s, _, tail = rest.partition("#")
         path = expand_spec_path(path_s, cfg, root, period)
+        if not allow_reference:
+            assert_runtime_source(path, cfg, root)
         ref = portable_ref(path, cfg, root)
+        if not path.is_file():
+            sys.exit("Data file not found: %s. A missing live input is an error: never fall back to the reference workbook." % ref)
     if kind == "csv":
         with open(path, newline="", encoding="utf-8-sig") as f:
             rd = csv.reader(f)
@@ -543,15 +597,78 @@ def load_rows(root, spec, cfg=None, period=None):
         rows, title = read_xlsx_table(path, sheet, bounds)
         return rows, {"ref": ref, "sheet": title, "hash": sha256_file(path)}
     if kind == "sql":
-        import importlib.util
-        vt = Path(root) / "tests" / "verification" / "verify_template.py"
-        if not vt.is_file():
-            sys.exit("sql: specs need tests/verification/verify_template.py (read-only SQL loader).")
-        spec_ = importlib.util.spec_from_file_location("verify_template", vt)
-        mod = importlib.util.module_from_spec(spec_)
-        spec_.loader.exec_module(mod)
-        return mod.load_side(root, spec, cfg or {}, period or "")
+        return load_sql_rows(root, rest, cfg, period or "")
     sys.exit("Unknown data spec %r (use csv:, xlsx: or sql:)" % spec)
+
+
+# ---- read-only SQL (runtime library; verify_template.py uses this too, never the other way round) ---------------------
+FORBIDDEN_SQL = re.compile(r"\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|exec|execute|call|into)\b", re.I)
+
+
+def get_connection(dsn):
+    """Return a DB-API connection using a READ-ONLY role. Adapt to the client's platform (pyodbc, psycopg, google-cloud-bigquery
+    DB-API, snowflake-connector...). Set the session read-only where the driver allows. Never print dsn."""
+    try:
+        import pyodbc  # example for SQL Server / Azure SQL; replace as needed
+    except ImportError:
+        sys.exit("Install a DB driver and adapt get_connection() (tools/checks/check_common.py; tools/requirements.txt).")
+    return pyodbc.connect(dsn, readonly=True, autocommit=True)
+
+
+def load_sql_rows(root, spec, cfg, period, connect=None):
+    """(rows, meta) from a read-only .sql file in the repo (SELECT / WITH only; :period is substituted). The DSN comes from the env var
+    named by database.dsn_env_var and is never printed. `connect` overrides get_connection (verify_template passes its own)."""
+    path = expand_spec_path(spec, cfg or {}, root, period)
+    text = path.read_text(encoding="utf8")
+    body = re.sub(r"--[^\n]*|/\*.*?\*/", "", text, flags=re.S).strip()
+    if not re.match(r"(?is)^(select|with)\b", body) or FORBIDDEN_SQL.search(body):
+        sys.exit("Refusing to run %s: read-only SELECT/WITH only (found a forbidden statement or keyword)." % spec)
+    if not re.fullmatch(r"\d{6}", str(period)):
+        sys.exit("period must be YYYYMM")
+    sql = text.replace(":period", "'%s'" % period)
+    env = (cfg or {}).get("database", {}).get("dsn_env_var", "DB_DSN_READONLY")
+    dsn = os.environ.get(env)
+    if not dsn:
+        sys.exit("Set env var %s to the read-only connection string (do not put it in any file)." % env)
+    conn = (connect or get_connection)(dsn)
+    try:
+        cur = conn.cursor()
+        cur.execute(sql)
+        head = [norm(d[0]) for d in cur.description]
+        rows = [dict(zip(head, r)) for r in cur.fetchall()]
+    finally:
+        conn.close()
+    return rows, {"ref": portable_ref(path, cfg or {}, root), "hash": sha256_file(path),
+                  "modified": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def load_mapping(name, cfg, repo_root, key_col=None):
+    """Rows of one mapping (a sheet of <data_root>/<process>/_config/mappings.xlsx), for process_ and check_ scripts. With `key_col`,
+    returns {key: row} and refuses duplicate or blank keys. A missing config workbook or sheet is an error (never a reference fallback)."""
+    path = config_workbook(cfg, repo_root)
+    if not path.is_file():
+        sys.exit("Mapping config not found: %s. Create it once with tools/extract_mappings.py (from the reference workbook) "
+                 "or have the process owner save it; the automation never reads mappings from reference/." % portable_ref(path, cfg, repo_root))
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        if name not in wb.sheetnames:
+            sys.exit("Mapping %r is not a sheet of %s (sheets: %s)." % (name, portable_ref(path, cfg, repo_root), ", ".join(wb.sheetnames)))
+    finally:
+        wb.close()
+    rows, _ = read_xlsx_table(path, name, "")
+    if key_col is None:
+        return rows
+    out = {}
+    for r in rows:
+        k = r.get(key_col)
+        k = "" if k is None else str(k).strip()
+        if not k:
+            sys.exit("Mapping %r has a row with a blank %s." % (name, key_col))
+        if k in out:
+            sys.exit("Mapping %r has duplicate key(s) in %s; fix _config/%s (people own it)." % (name, key_col, CONFIG_WORKBOOK))
+        out[k] = r
+    return out
 
 
 # ---- masking, capping, hashing and the Flow payload -------------------------------------------------------------------

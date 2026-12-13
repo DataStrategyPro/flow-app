@@ -16,6 +16,6 @@ Run verification for the period named after the command (optionally followed by 
 4. On a mismatch, diagnose from the local validation CSV, change one thing, rerun and record. Stop after three iterations on the same cause and ask me.
 5. Finish with a table per target: period, run no., matched, rows compared, mismatched, missing left and right, pass rate so far, and the next step.
 
-Verification scripts are `verify_<target>.py`. Permanent checks (`check_` scripts) are run by `/build-checks`, not here.
+Verification is the separate validation pass and the only code that reads the reference (left side). If a script exits 3, the period has no reference file: report it as "validation skipped (no reference)", record nothing, and do not treat it as a failure or create a reference. Verification scripts are `verify_<target>.py`. Permanent checks (`check_` scripts) are run by `/build-checks`, not here.
 
 Never widen tolerance or drop rows. Sign-off is mine, not yours.

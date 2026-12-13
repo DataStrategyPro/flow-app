@@ -234,7 +234,8 @@ $static = @(
   '.github/agents/excel-decomposer.agent.md', '.github/instructions/sql.instructions.md', '.github/instructions/python.instructions.md',
   '.github/skills/decompose-workbook/SKILL.md', '.github/skills/replicate-input/SKILL.md', '.github/skills/run-verification/SKILL.md',
   '.github/skills/scaffold-period/SKILL.md', '.github/skills/flow-status/SKILL.md', '.github/skills/build-checks/SKILL.md',
-  'tools/profile_workbook.py', 'tools/scaffold_period.py', 'tools/audit_data_root.py', 'tools/requirements.txt', 'tests/verification/verify_template.py',
+  'tools/profile_workbook.py', 'tools/scaffold_period.py', 'tools/audit_data_root.py', 'tools/extract_mappings.py', 'tools/audit_reference_use.py',
+  'tools/requirements.txt', 'tests/verification/verify_template.py',
   'tools/checks/check_common.py', 'tools/checks/check_accounting.py', 'tools/checks/check_mapping_coverage.py', 'tools/checks/check_template.py',
   'src/README.md', 'sql/README.md', 'tests/verification/README.md')
 foreach ($f in $static) { Put $f $f }

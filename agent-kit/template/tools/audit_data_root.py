@@ -6,7 +6,8 @@ Usage:  python tools/audit_data_root.py [--process "Process Name"]
 Lists, under the resolved data root (env FLOWKB_DATA_ROOT / DATA_ROOT, else paths.data_root, else "Automated Processes"):
   - code or SQL files (.py .sql .ps1 .sh ...): scripts live in the repo (src/, sql/, tests/, tools/), never under the data root
   - files loose at the root, process or period level other than README.md (everything belongs in a role folder)
-  - folders that are not <process>/<YYYYMM>/{reference,input,output,validation}, output/archive or <process>/_history
+  - folders that are not <process>/<YYYYMM>/{reference,input,output,validation}, output/archive, <process>/_history or
+    <process>/_config (the Excel mapping config, with _config/archive)
 Exit code 0 = clean, 1 = findings. It changes nothing and prints portable paths (<data_root>/...), not local absolute ones.
 """
 import argparse
@@ -47,15 +48,16 @@ def audit(dr, process=None):
                 found.append((shown(f), "code or SQL under the data root (move it to the repo)"))
             elif f in OK_LOOSE or f.startswith("~$"):
                 continue
-            elif n <= 2 and not (n == 2 and parts[1] == cc.HISTORY_DIR):
+            elif n <= 2 and not (n == 2 and parts[1] in (cc.HISTORY_DIR, cc.CONFIG_DIR)):
                 found.append((shown(f), "loose file at the %s level (belongs in a role folder)" % ("root", "process", "period")[n]))
         for sub in list(dirnames):
-            ok = (n == 0 or (n == 1 and (re.fullmatch(r"\d{6}", sub) or sub == cc.HISTORY_DIR)) or
-                  (n == 2 and parts[1] != cc.HISTORY_DIR and sub in cc.ROLE_FOLDERS) or
+            ok = (n == 0 or (n == 1 and (re.fullmatch(r"\d{6}", sub) or sub in (cc.HISTORY_DIR, cc.CONFIG_DIR))) or
+                  (n == 2 and parts[1] not in (cc.HISTORY_DIR, cc.CONFIG_DIR) and sub in cc.ROLE_FOLDERS) or
+                  (n == 2 and parts[1] == cc.CONFIG_DIR and sub == "archive") or
                   (n == 3 and parts[2] == "output" and sub == "archive") or n >= 4 or
                   (n >= 3 and parts[2] in ("reference", "input", "validation", "output")))
             if not ok:
-                found.append((shown(sub) + "/", "folder outside the layout <process>/<YYYYMM>/{reference,input,output,validation} or _history"))
+                found.append((shown(sub) + "/", "folder outside the layout <process>/<YYYYMM>/{reference,input,output,validation}, _history or _config"))
                 dirnames.remove(sub)
     return found
 

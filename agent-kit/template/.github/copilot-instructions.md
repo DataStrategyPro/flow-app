@@ -10,17 +10,22 @@ This repo automates client Excel-based reporting processes for Data Strategy Lim
 The data root is one folder with the same structure for every process. Never hardcode it: resolve it with `tools/checks/check_common.py` (`resolve_data_root`, `process_dir`, `validation_dir`; precedence env var > `paths.data_root` > `Automated Processes`). It may be an absolute path outside the repo.
 ```
 <data_root>/<Process Name>/<YYYYMM>/
-  reference/    original Excel + process notes. READ-ONLY. Basis for decomposition, cloning and verification
+  reference/    original Excel + process notes. READ-ONLY. Assessment (decomposition) and validation (verify_) ONLY; never a runtime input
   validation/   comparison results (reference vs automated). Written by verification and check scripts and the profiler
-  input/        monthly Excel inputs that cannot come from a database or other connector. READ-ONLY for agents
+  input/        monthly Excel/CSV inputs (live, supplied each period) that cannot come from a database or other connector. READ-ONLY for agents
   output/       files the automation generates (Excel, PDF, checks)
     archive/    every older copy of an output; only the latest stays in output/
+<data_root>/<Process Name>/_config/mappings.xlsx   Excel mapping config (one sheet per mapping), kept across periods; written once by tools/extract_mappings.py, then owned by people
 ```
 - A file's role is the folder it sits in (`reference`, `input`, `output`, `output/archive`, `validation`); there is no per-file configuration. `check_common.infer_role(path)` reads it.
 - One folder per process, one per month in `YYYYMM`, plus `<data_root>/<Process Name>/_history/` for state the check scripts keep across periods (the stale-mapping key history `<check>__keys.json`; local, never sent to Flow; the old location `<Process Name>/<check>__keys.json` is still read). Create a missing period with `/scaffold-period` (it runs `tools/scaffold_period.py`, which writes the README stubs itself, so it works for the first period of an external root); never invent other folder names.
 - Never write outside the data root except code, SQL, tests, docs and tools listed below. Unmasked results, profiles and outputs never go in a folder inside the repo when the data root is external. If the data root does not exist (OneDrive not synced), stop and say so; do not create it.
 - Before overwriting an output, move the old file to `output/archive/<name>_<YYYYMMDD-HHMMSS>.<ext>`.
 - Reference files are never edited, renamed, saved, recalculated or re-exported. If a transform is needed, have a repo script write the result to `validation/`.
+
+### Reference files: assessment and validation only
+- Reference files are for assessment and validation only. The period's `reference/` workbook is read to understand the process (profile, classify, decompose) and by `verify_` scripts to validate the automation. It is never a runtime input: once the process is automated there is no reference file, so `process_`, `report_` and `check_` scripts and SQL never read it, not even as a fallback when a live input is missing (that is an error to report). From the reference you may extract only (a) **mappings**, into the Excel config workbook `<data_root>/<process>/_config/mappings.xlsx` with `tools/extract_mappings.py`, and (b) **transformation rules**, as code in `src/<slug>/` (or SQL). Never extract or hardcode a **number** from it (amounts, balances, totals, targets, rates, plugs, adjustments): figures refresh every period and come from live inputs (`input/` files supplied each period, or read-only SQL). `check_common.load_rows` and the `check_` runner refuse a `reference/` path; `tools/audit_reference_use.py` must report no runtime reference dependency before hand-off.
+- Allowed from the reference: mappings (to `_config/mappings.xlsx`) and transformation rules (to code). Forbidden: any figure, any runtime read, any fallback. Validation (`verify_` scripts, reference = left side) is a separate pass the runtime never calls; with no reference for a period it exits 3 (skipped).
 
 ### Never write to the data root
 - **Never create, edit, move, rename or delete files under the data root yourself** with an edit tool, a terminal redirect, `cp`, `mv` or `rm`. The data root belongs to the client.
@@ -36,7 +41,8 @@ The data root is one folder with the same structure for every process. Never har
 | Process code (Python) | `src/<slug>/process_<step>.py` |
 | Permanent checks | `src/<slug>/check_<name>.py` (from `tools/checks/check_template.py`; library in `tools/checks/`) |
 | Reports and outputs | `src/<slug>/report_<output>.py` |
-| SQL, one file per replicated input | `sql/<slug>/process_<input_slug>.sql`, mappings in `sql/<slug>/mappings/` |
+| SQL, one file per replicated input | `sql/<slug>/process_<input_slug>.sql` |
+| Mappings (Excel config) | `<data_root>/<Process Name>/_config/mappings.xlsx` (one sheet per mapping, from `tools/extract_mappings.py`; read with `check_common.load_mapping` or `xlsx:{config_dir}/mappings.xlsx#<mapping>`) |
 | Verification scripts | `tests/verification/<slug>/verify_<target_slug>.py` (from `tests/verification/verify_template.py`) |
 | Helper tools | `tools/` |
 | Working log | `docs/WORKING_LOG.md` (append only, no data values) |
@@ -78,10 +84,10 @@ Whenever the data is financial (ledger, trial balance, journals, statements, sub
 Flow records the upstream system behind every input sheet (SAP, TM1, Cognos, Oracle EBS, Hyperion/HFM, a warehouse), the team that supplies it (`provided_by`) and how it is extracted (`extract_method`). Read these from the workbook, the notes in `reference/` or by asking the consultant; never guess. Reuse systems from `list_systems`; add one with `create_system` only when it is missing, with no connection details. An Excel extract stays a manual input even when SAP is behind it. When an input is replaced by a read from a warehouse, pass `via_system` to `replace_source` so the lineage back to SAP is kept.
 
 ## Input maturity
-Every input has a stage: **red** = a sheet inside the reference Excel workbook, **amber** = a standalone file saved to SharePoint where the automations pick it up, **green** = a table read straight from a database. Inputs recorded from the reference workbook start red (`maturity_workbook`, `maturity_sheet`); record amber only when the notes show the file is on SharePoint (`set_input_maturity`, `url`); never set green (a person's sign-off of the verification does). Say why in `note`, and always pass the pinned `process_id` to `list_input_maturity`.
+Every input has a stage (a red input cannot feed the automation: it must first come from `input/` or SQL): **red** = a sheet inside the reference Excel workbook, **amber** = a standalone file saved to SharePoint where the automations pick it up, **green** = a table read straight from a database. Inputs recorded from the reference workbook start red (`maturity_workbook`, `maturity_sheet`); record amber only when the notes show the file is on SharePoint (`set_input_maturity`, `url`); never set green (a person's sign-off of the verification does). Say why in `note`, and always pass the pinned `process_id` to `list_input_maturity`.
 
 ## Reusable mappings and the stale-mapping check
-Any lookup, crosswalk or classification (product code to category, account to reporting line, cost centre to entity) is a reusable mapping. Search `list_mappings` / `find_mapping_candidates` before building a new one; create it with labels (`create_mapping`) and `attach_mapping` it to every node that uses it. Every mapping also gets a stale-mapping check (`tools/checks/check_mapping_coverage.py`): source values with no mapping entry, with counts and amounts affected, new keys since last period, and entries no longer used. Record it on a `check` node and `attach_mapping` with `role: coverage_check` so the mapping shows its latest result and pass rate.
+Any lookup, crosswalk or classification (product code to category, account to reporting line, cost centre to entity) is a reusable mapping. Search `list_mappings` / `find_mapping_candidates` before building a new one; create it with labels (`create_mapping`) and `attach_mapping` it to every node that uses it. The table itself lives in the Excel config workbook `_config/mappings.xlsx` (lifted once from the reference with `tools/extract_mappings.py`); the automation reads it there, never from the reference. Every mapping also gets a stale-mapping check (`tools/checks/check_mapping_coverage.py`): source values with no mapping entry, with counts and amounts affected, new keys since last period, and entries no longer used. Record it on a `check` node and `attach_mapping` with `role: coverage_check` so the mapping shows its latest result and pass rate.
 
 ## Working style
 - One change per iteration, then rerun and record. Do not widen tolerance, drop rows or alter expected results to force a match.
