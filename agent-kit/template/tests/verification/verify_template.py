@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Verification script template: compare a LEFT side (Excel / reference) with a RIGHT side (SQL / automated output).
 
+This is the VALIDATION pass, separate from the automated process. Reference files are for assessment and validation only:
+  - Only the LEFT side may read a period's reference/ folder. The RIGHT side is what the automation produced (output/, a live
+    input or SQL); a right side in reference/ is refused, because then nothing automated is being checked.
+  - The automated process (process_ / report_ / check_ scripts) never imports or runs this file, and never needs a reference file.
+  - When a period has no reference file (the normal case once the process is automated) the script says so, writes nothing and
+    exits with code 3 ("validation skipped"), so a scheduler can tell it apart from a pass (0) or a mismatch (1).
+
 Copy to tests/verification/<slug>/verify_<target_slug>.py (the verify_ prefix is the naming convention for parallel-run verification; permanent checks are check_ scripts, see tools/checks/), then edit DEFAULTS (or pass arguments). Run from the repo root.
 Compares the FULL data locally, writes results to the period's validation/ folder, and writes a capped, masked
 payload (`.flow.json`) in the exact shape of Flow's `record_run` MCP tool. The agent then calls `record_run` with it.
@@ -114,43 +121,35 @@ def load_csv(root, spec, cfg=None, period=None):
     return rows, {"ref": cc.portable_ref(path, cfg or {}, root), "hash": sha256_file(path), "modified": iso_mtime(path)}
 
 
-FORBIDDEN_SQL = re.compile(r"\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|exec|execute|call|into)\b", re.I)
-
-
 def load_sql(root, spec, cfg, period):
-    path = rel(root, spec, cfg, period)
-    text = path.read_text(encoding="utf8")
-    body = re.sub(r"--[^\n]*|/\*.*?\*/", "", text, flags=re.S).strip()
-    if not re.match(r"(?is)^(select|with)\b", body) or FORBIDDEN_SQL.search(body):
-        sys.exit("Refusing to run %s: read-only SELECT/WITH only (found a forbidden statement or keyword)." % spec)
-    if not re.fullmatch(r"\d{6}", period):
-        sys.exit("period must be YYYYMM")
-    sql = text.replace(":period", "'%s'" % period)
-    env = cfg.get("database", {}).get("dsn_env_var", "DB_DSN_READONLY")
-    dsn = os.environ.get(env)
-    if not dsn:
-        sys.exit("Set env var %s to the read-only connection string (do not put it in any file)." % env)
-    conn = get_connection(dsn)
-    cur = conn.cursor()
-    cur.execute(sql)
-    head = [norm(d[0]) for d in cur.description]
-    rows = [dict(zip(head, r)) for r in cur.fetchall()]
-    conn.close()
-    return rows, {"ref": cc.portable_ref(path, cfg or {}, root), "hash": sha256_file(path), "modified": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    "Read-only SQL side; the loader lives in tools/checks/check_common.py (runtime library), this script only uses it."
+    return cc.load_sql_rows(root, spec, cfg, period, connect=get_connection)
 
 
 def get_connection(dsn):
-    """Return a DB-API connection using a READ-ONLY role. Adapt to the client's platform (pyodbc, psycopg, google-cloud-bigquery
-    DB-API, snowflake-connector...). Set the session read-only where the driver allows. Never print dsn."""
-    try:
-        import pyodbc  # example for SQL Server / Azure SQL; replace as needed
-    except ImportError:
-        sys.exit("Install a DB driver and adapt get_connection() in this script (tools/requirements.txt).")
-    return pyodbc.connect(dsn, readonly=True, autocommit=True)
+    """Return a DB-API connection using a READ-ONLY role (default: check_common.get_connection). Adapt here only if this
+    verification needs a different driver. Never print dsn."""
+    return cc.get_connection(dsn)
 
 
-def load_side(root, spec, cfg, period):
+SKIPPED = 3          # exit code: no reference for this period, nothing compared or written
+
+
+class NoReference(Exception):
+    "The left (reference) file for this period does not exist."
+
+
+def load_side(root, spec, cfg, period, side="left"):
+    """(rows, meta) for one side. side="left" may read reference/ (the validation baseline; raises NoReference when the period has
+    none); side="right" is the automated result and is refused if it points into reference/."""
     kind, _, rest = spec.partition(":")
+    if kind in ("xlsx", "csv"):
+        path = rel(root, rest.partition("#")[0], cfg, period)
+        if cc.is_reference_path(path, cfg, root):
+            if side != "left":
+                cc.assert_runtime_source(path, cfg, root, what="right (automated) side")
+            if not path.is_file():
+                raise NoReference(cc.portable_ref(path, cfg or {}, root))
     if kind == "xlsx":
         return load_xlsx(root, rest, cfg, period)
     if kind == "csv":
@@ -301,8 +300,13 @@ def main(argv=None):
     hash_all, salt_env, hash_n = hash_settings(rows_cfg)
     salt = get_salt(salt_env, hash_all or bool(rows_cfg.get("mask_columns")))   # fail before any file is written
 
-    left, lmeta = load_side(root, a.left, cfg, a.period)
-    right, rmeta = load_side(root, a.right, cfg, a.period)
+    try:
+        left, lmeta = load_side(root, a.left, cfg, a.period, side="left")
+    except NoReference as e:
+        print("%s: validation skipped for %s: no reference file (%s). The automated process does not need one; nothing written." % (
+            a.target_slug, a.period, e))
+        return SKIPPED
+    right, rmeta = load_side(root, a.right, cfg, a.period, side="right")
     res, dl, dr = compare(left, right, keys, vals, a.tolerance)
     counts = {s: sum(1 for r in res if r["status"] == s) for s in ("match", "mismatch", "missing_left", "missing_right")}
     matched = counts["mismatch"] + counts["missing_left"] + counts["missing_right"] == 0 and len(res) > 0

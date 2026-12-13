@@ -16,7 +16,13 @@ Run:  python src/<slug>/check_<slug>.py --period 202610            (all checks)
       python src/<slug>/check_<slug>.py --only debits_equal_credits --message "added entity to the grouping"
       python src/<slug>/check_<slug>.py --list                      (show the available checks and their parameters)
 
-Data paths may be relative to the repo root, absolute, or use the placeholders {data_root}, {process_dir} and {period}. The data
+Checks run every period as part of the automated process, so they never read the reference workbook: a data spec in a period's
+reference/ folder is refused (check_common.assert_runtime_source). Check the automated outputs (output/), live inputs (input/, sql:)
+and the Excel mapping config ({config_dir}/mappings.xlsx#<mapping>, created once by tools/extract_mappings.py). Comparing against
+the reference is verification (tests/verification/verify_*.py), not a check.
+
+Data paths may be relative to the repo root, absolute, or use the placeholders {data_root}, {process_dir}, {period} and
+{config_dir} (= <data_root>/<process>/_config). The data
 root is read from the env var FLOWKB_DATA_ROOT (or DATA_ROOT), else `paths.data_root` in flow.project.json, else "Automated
 Processes" (see check_common.resolve_data_root). Only a portable reference (never a local absolute path) goes to Flow.
 
@@ -70,7 +76,7 @@ CHECKS = [
     #  "data": "csv:{process_dir}/input/tb_history.csv",
     #  "params": {"key_col": "account", "period_col": "period", "value_col": "balance", "pct_threshold": 0.25, "abs_threshold": 1000}},
     # {"slug": "mapping_coverage_products", "check": "mapping_coverage", "node_id": 0,
-    #  "data": "csv:{process_dir}/input/claims.csv", "data2": "csv:sql/<slug>/mappings/product_category.csv",
+    #  "data": "csv:{process_dir}/input/claims.csv", "data2": "xlsx:{config_dir}/mappings.xlsx#product_category",
     #  "params": {"data_key_col": "product_code", "mapping_key_col": "product_code", "mapping_value_col": "category",
     #             "amount_col": "paid", "history": True}},
 ]
@@ -91,7 +97,7 @@ def run_one(entry, cfg, root, period, message, script):
         spec = entry.get(key)
         if not spec:
             sys.exit("%s needs %r" % (entry["slug"], key))
-        rows, meta = load_rows(root, spec, cfg, period)                 # {data_root}, {process_dir}, {period} are filled in there
+        rows, meta = load_rows(root, spec, cfg, period)                 # placeholders filled in there; reference/ paths are refused
         params[name] = rows
         metas.append(meta)
     hist_path = None

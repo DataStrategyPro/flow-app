@@ -1,3 +1,3 @@
-# reference (read-only for agents)
+# reference (read-only; assessment and validation only)
 
-The original Excel workbook for this period and any process notes (walkthrough notes, emails saved as text, screenshots of controls). Used to decompose and clone the process, and to verify the automation: kept for historic and parallel runs. Never edit, rename, save or recalculate files here.
+The original Excel workbook for this period and any process notes (walkthrough notes, emails saved as text, screenshots of controls). Used to assess and decompose the process, and by the `verify_` scripts to validate the automation: kept for historic and parallel runs. It is never a runtime input: the automated process must run when this folder is empty, because once the process is automated there is no workbook. Mappings found here are extracted once into `<Process Name>/_config/mappings.xlsx` (`tools/extract_mappings.py`), transformation rules become code, and figures are never copied out of it. Never edit, rename, save or recalculate files here.

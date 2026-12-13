@@ -23,6 +23,7 @@ agent-kit/
     Automated Processes/                         README stubs and an example period; created under the external data root (or, with --scaffold, an optional in-repo data root)
     src/ sql/ tests/verification/ docs/          code locations and the working log (copied only with --scaffold)
     tools/profile_workbook.py                    workbook profiler (openpyxl, read-only)
+    tools/map_workbook.py                        workbook map for Flow drill-down (structure only, read-only): sheets / Power Query / VBA as sub-nodes, keyed data flows (VLOOKUP, SUMIFS, pivot, merge ...), external-source placeholders -> validation/workbook_map.json for apply_workbook_map (Flow 3.6+)
     tools/scaffold_period.py                     creates period folders and README stubs under the data root (the only agent-run writer outside output/validation)
     tools/audit_data_root.py                     read-only audit of the data root (no code, no loose files, no unexpected folders)
     tests/verification/verify_template.py        compare two sides, write results + Flow payload (verify_ scripts)
@@ -87,14 +88,14 @@ The value may be relative (resolved against the repo root) or absolute (used as 
 `git status` in a new process repo should show only `flow.project.json`. Period folders are created under the data root. Tools stay in this kit: from the process repo run `python <flow-repo>/agent-kit/template/tools/scaffold_period.py --period YYYYMM`. Add `--scaffold` only if you want the old in-repo kit layout.
 
 ## Flow MCP tools (real, read from `mcp_server.py` on branch `feature/source-migration`, 84 tools)
-Tool names below are **real**, not placeholders. The agent is allowed 44 of them (allowlist in the agent's `tools:` and in `.mcp.json`; keep both in sync).
+Tool names below are **real**, not placeholders. The agent is allowed 45 of them (allowlist in the agent's `tools:` and in `.mcp.json`; keep both in sync).
 
 | Use | Allowed tools |
 | --- | --- |
 | Orient | `health`, `get_schema`, `get_process` / `get_process_settings` (read-only: masking and row cap; `get_project` / `get_project_settings` are the same on every Flow, and the only ones on a Flow older than 3.2), `list_events` |
 | Reusable mappings | `list_mappings`, `get_mapping`, `find_mapping_candidates` (the only cross-process reads: names, labels and descriptions, no data), `create_mapping`, `update_mapping`, `attach_mapping` |
 | Upstream systems | `list_systems` (names, kinds, teams, counts: no data), `create_system`, `update_system`, `connect_systems`, `link_sources_to_systems` |
-| Graph | `create_node`, `get_node`, `update_node`, `create_edge`, `update_edge` |
+| Graph | `create_node`, `get_node`, `update_node`, `create_edge`, `update_edge`, `apply_workbook_map` (Flow 3.6+: the drill-down workbook map from `tools/map_workbook.py`) |
 | Files and code links | `list_links`, `add_link`, `update_link` |
 | Sources | `list_sources`, `get_source`, `create_source`, `update_source`, `replace_source`, `eliminate_source`, `migration_status` |
 | Input maturity (red / amber / green) | `get_input_maturity`, `set_input_maturity` (the agent records red and amber, never green), `list_input_maturity` (always with the pinned `process_id`). `maturity_summary` is withheld: it is cross-process |
@@ -127,6 +128,10 @@ Docs used:
 
 ## Data protection, in one place
 `.gitignore` managed block (client data, spreadsheets, CSV, parquet, databases, PDFs, `.env`, keys, `*.flow.json`); setup verifies it with `git check-ignore`. Agent rules: read-only database role and `SELECT`/`WITH` only (the verification script also refuses anything else), no credentials anywhere, no external services, masked samples in chat, staff names and work emails extracted for ownership, genuinely sensitive personal data means stop and ask. Row-level results to Flow are capped and masked by `row_results` in `flow.project.json` (`max_rows_to_flow` 500, `matches_sample` 25, `hash_row_keys` false by default, `mask_columns`, `mask_text_values`). Hashing needs a secret salt in the environment (`ROW_HASH_SALT`, or the env var named by `key_hash_salt_env_var`), never in a file. Flow adds its own server-side row cap and per-project masking as a second line of defence. Tool allowlists stop the agent approving, signing off, deleting or reading other projects. Instructions guide the model but are not a permission boundary: keep terminal auto-approve off, and use a database role that cannot write.
+
+## Reference files: assessment and validation only
+A period's `reference/` workbook is read to understand the process (profile, classify, decompose) and by `verify_` scripts to check the automation. It is never a runtime input, because once a process is automated there is no reference workbook. Two things may be taken from it, once: **mappings**, lifted into the Excel config workbook `<data_root>/<process>/_config/mappings.xlsx` by `tools/extract_mappings.py` (keys and labels; a numeric column only with `--allow-numeric` and a reason; columns named like figures and formula cells are refused; an `_about` sheet records the source), and **transformation rules**, written as code. Figures (amounts, totals, targets, period rates, adjustments) are never extracted: they come from live inputs (`input/` each period, or read-only SQL).
+Enforced in code: `check_common.load_rows` and the `check_` runner refuse a `reference/` path and stop on a missing input instead of falling back (`assert_runtime_source`); `load_mapping()` and the `{config_dir}` placeholder read the config; the read-only SQL loader moved into `check_common` so runtime code never imports the verification template; `verify_template.py` reads the reference only on its left side, refuses it on the right, and exits 3 (validation skipped, nothing written) when a period has no reference; `tools/audit_reference_use.py` statically scans `src/` and `sql/` for reference paths, reference loaders, `allow_reference`, verification imports and literals that look like copied figures; `audit_data_root.py` accepts `_config/`.
 
 ## Tested
 `setup-client.sh` and `setup-client.ps1` (PowerShell 7 only; 5.1 not available here) against a throw-away Flow instance built from the `feature/source-migration` code on a temporary database: initialize, `get_project`, `list_projects`, wrong id, wrong name, wrong token, missing token, remote http refused, re-run (idempotent), gitignore check. `profile_workbook.py` and `verify_template.py` against a synthetic workbook, including hash/mask mode, the SQL read-only refusal, and a real `record_run` of the generated payload. Not tested: the agent itself in VS Code with Copilot, a real client database driver (`get_connection()` is a stub for `pyodbc`), PowerShell 5.1.
@@ -177,3 +182,8 @@ The agent builds all of the accounting checks the data supports by default whene
 
 ## Tested, pointer-only setup (3 Dec 2026)
 - Default `setup-client` (bash, and PowerShell 7 when `pwsh` is available) writes only `flow.project.json` in a new process repo, creates period folders under an external data root, and refuses an in-repo data root and a missing `--data-root` without a terminal. `--scaffold` / `-Scaffold` restores the previous in-repo kit layout. `python agent-kit/selftest/test_check_library.py` covers both paths.
+
+## Tested, reference rule (12 Dec 2026)
+- `python agent-kit/selftest/test_check_library.py`: 67 tests (62 before), all pass (PowerShell test skipped: no `pwsh`). New: `load_rows` and the check runner refuse reference specs, a missing input stops with no fallback; `extract_mappings.py` refuses numbers without consent, figure-named columns even with consent, formula cells, duplicates and overwriting without `--replace` (archives on replace); a synthetic process runs end to end (process, check, audit) with the `reference/` folder removed; verification exits 3 with no reference and matches with it; a right side in `reference/` is refused; the auditor flags reference paths, loaders, `allow_reference`, verification imports and figure-like literals.
+- End-to-end mock (`dsl/e2e-mock-20261203`): the Monthly Sales Commission pipeline read three tabs of the reference workbook at run time and fell back to its FX tab; the check read Product_Map from it. Refactored to live inputs + `_config/mappings.xlsx` + rules in code; with the reference folder moved away the process, report and checks ran, and with it restored both verifications matched (32/32 and 16/16). Outputs were byte-identical to the earlier reference-fed run.
+- **Not tested:** a live Copilot session following the new wording, `setup-client.ps1` (copy list only changed), SQL specs against a real database.

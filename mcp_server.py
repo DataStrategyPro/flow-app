@@ -81,6 +81,8 @@ NODE_COLS = {
     "against_ref": S("check: right side outside the flow, e.g. 'GL trial balance in SAP'"),
     "tolerance": N("check / verification: absolute tolerance"),
     "phase_from": S("phase the node appears in", core.PHASES), "phase_to": S("phase the node retires in", core.PHASES),
+    "parent_node_id": S("Schema 8 drill-down: the node this one sits inside (e.g. a sheet inside its Excel workbook node). "
+                        "Top-level nodes have none; '' or null lifts the node to the top level"),
 }
 NODE_TYPES_ENUM = list(core.NODE_TYPES)
 LINK_PROPS = {
@@ -174,11 +176,29 @@ TOOLS = [
                                                        "actor": ACTOR}, **NODE_COLS), ["node_id"], path=["node_id"]),
     T("delete_node", core.h_delete_node, "Delete a node (its edges, links and runs go with it).",
       {"node_id": NID, "actor": ACTOR}, ["node_id"], path=["node_id"], destructive=True),
-    T("create_edge", core.h_create_edge, "Connect two nodes.", {"project_id": PID, "source_id": S("From node"),
-      "target_id": S("To node"), "label": S("Label"), "actor": ACTOR}, ["project_id", "source_id", "target_id"],
-      path=["project_id"]),
-    T("update_edge", core.h_update_edge, "Change an edge label.", {"edge_id": S("Edge id"), "label": S("Label"),
-      "actor": ACTOR}, ["edge_id"], path=["edge_id"]),
+    T("create_edge", core.h_create_edge, "Connect two nodes. Optional `data` (schema 8) holds structure facts about the "
+      "flow, e.g. {'mechanism': 'VLOOKUP', 'formula_count': 120, 'keys': [...], 'returned_columns': [...]}; never figures.",
+      {"project_id": PID, "source_id": S("From node"), "target_id": S("To node"), "label": S("Label"),
+       "data": O("Structure facts about the flow (JSON object)"), "actor": ACTOR},
+      ["project_id", "source_id", "target_id"], path=["project_id"]),
+    T("update_edge", core.h_update_edge, "Change an edge's label and/or data (data is merged unless replace_data is "
+      "true; a key set to null is removed).", {"edge_id": S("Edge id"), "label": S("Label"),
+                                                "data": O("Structure facts about the flow (JSON object)"),
+                                                "replace_data": B("Replace data instead of merging"),
+                                                "actor": ACTOR}, ["edge_id"], path=["edge_id"]),
+    T("apply_workbook_map", core.h_apply_workbook_map, "Schema 8: create or update the drill-down graph of one Excel "
+      "workbook from the JSON that tools/map_workbook.py writes (workbook_map.json): one workbook node at the top level "
+      "with placeholder nodes for the external sources feeding it, and inside it one sub-node per sheet, VBA module "
+      "and Power Query, joined by edges that carry the mechanism (VLOOKUP, SUMIFS, pivot, Power Query merge, VBA "
+      "read/write) and the lookup / criteria keys. Idempotent: re-running updates the same nodes (matched on map_id + "
+      "map_key), never overwrites fields filled in from documentation, never moves or deletes nodes (missing ones are "
+      "flagged map_stale). Use dry_run first to see the plan.",
+      {"project_id": PID, "map": O("The whole workbook_map.json object (format 'flowkb-workbook-map')"),
+       "dry_run": B("Report what would change and write nothing"),
+       "adopt": O("Existing nodes to reuse instead of creating new ones, {map_key: node_id}, e.g. {'sheet:Calc': '<id of "
+                  "the Calc step from an earlier decomposition>'}. Unmapped input nodes whose data.sheet is that sheet "
+                  "are adopted automatically. dry_run lists what was adopted."), "actor": ACTOR},
+      ["project_id", "map"], path=["project_id"]),
     T("delete_edge", core.h_delete_edge, "Remove an edge.", {"edge_id": S("Edge id"), "actor": ACTOR}, ["edge_id"],
       path=["edge_id"], destructive=True),
     T("list_links", core.h_list_links, "Links on a node (code, input / reference / validation / output files, docs).",
@@ -587,6 +607,14 @@ INSTRUCTIONS = (
     "Every input also has a maturity stage: red = a sheet in the reference Excel workbook, amber = a standalone file on SharePoint, "
     "green = a database table (get_input_maturity / set_input_maturity / list_input_maturity / maturity_summary); new inputs "
     "from the reference workbook are red, and only move one forward once it really has. "
+    "Reference workbooks are for assessment and validation only: an automated process never reads one at run time (there is no "
+    "reference once it is automated), so a red input must first come from an input file or a database; from a reference only "
+    "mappings (into the process's Excel config) and transformation rules (into code) are taken, never figures. "
+    "Drill-down (schema 8): a node can sit inside another (parent_node_id). An Excel workbook is mapped as ONE node at the "
+    "top level, fed by placeholder input nodes for the source systems behind it; inside it each sheet, VBA module and "
+    "Power Query is a sub-node, and edges between them carry data (mechanism such as VLOOKUP / SUMIFS / pivot / "
+    "Power Query merge / VBA, lookup and criteria keys, returned or aggregated columns). apply_workbook_map writes that "
+    "graph from tools/map_workbook.py output; fill the placeholders from documentation with update_node. "
     "Script names follow process_ / check_ / report_ / verify_ and are recorded as code links on the matching node. "
     "Start with get_schema and list_processes. Your changes are logged as 'proposed' in the review queue until a person "
     "approves them. When documenting ownership, owners, approvers, contacts or validators, record staff and role-holder "

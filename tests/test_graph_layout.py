@@ -79,7 +79,7 @@ class Assets(unittest.TestCase):
     def test_versions_agree_and_page_links_the_layout_script(self):
         core_src = open(os.path.join(ROOT, "flowkb_core.py")).read()
         ver = re.search(r'APP_VERSION = "([^"]+)"', core_src).group(1)
-        self.assertEqual(ver, "3.5.0")
+        self.assertEqual(ver, "3.6.0")
         self.assertIn("APP_JS_VERSION = '%s'" % ver, open(os.path.join(ROOT, "static", "app.js")).read())
         main = open(os.path.join(ROOT, "main.py")).read()
         self.assertIn('/layout.js?v={core.APP_VERSION}', main)
